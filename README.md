@@ -100,19 +100,78 @@ python scripts/run_walk_forward.py --data /kaggle/working/data/BTCUSDT/5m --devi
 
 `--reuse-checkpoints` skips a finished `(window, seed)` only when `config.json` hashes to the same `TrainConfig`, window start/end timestamps, train-data fingerprint, and seed. Checkpoints and CSV files are replaced atomically. The summary is mean and std Sharpe across windows and seeds, the 5th percentile Sharpe, the worst max drawdown, and mean turnover. It prints LeWM minus each baseline, with N, the per-window deltas, and a sign count. A bootstrap 95% interval is included only when N is at least 8. `summary.txt` also records `periods_per_year` and the median bar spacing. `--interval` must agree with that spacing within 1%.
 
-Results below are a placeholder until that Kaggle run is filled in.
+## Results: Real-data walk-forward (BTCUSDT, Binance USDⓈ-M)
 
-| strategy | filter | sharpe_mean | sharpe_std | sharpe_p5 | max_drawdown | turnover |
-| --- | --- | --- | --- | --- | --- | --- |
-| mean_reversion | identity | — | — | — | — | — |
-| mean_reversion | kalman | — | — | — | — | — |
-| mean_reversion | hmm | — | — | — | — | — |
-| mean_reversion | lewm | — | — | — | — | — |
-| momentum | identity | — | — | — | — | — |
-| momentum | kalman | — | — | — | — | — |
-| momentum | hmm | — | — | — | — | — |
-| momentum | lewm | — | — | — | — | — |
-| stat_arb | identity | — | — | — | — | — |
-| stat_arb | kalman | — | — | — | — | — |
-| stat_arb | hmm | — | — | — | — | — |
-| stat_arb | lewm | — | — | — | — | — |
+One symbol, one seed. The tables are Kaggle runs of `scripts/run_walk_forward.py` on BTCUSDT USDⓈ-M klines. The synthetic benchmark above is a different process and is not a preview of these numbers. A 5-minute Sharpe and a 1-hour Sharpe use different `periods_per_year` values, so the two blocks are not on the same scale. Compare filters inside one block.
+
+### Setup
+
+Monthly walk-forward, 6-month train / 1-month test / 1-month step. LeWM is retrained on each window from past months only. The saved epoch is the one with the best validation vol R² (tie-break: lower validation loss). The validation tail is the last 10% of that train block, and an embargo of `2 * seq_len` bars sits between the encoder-training rows and that tail. Kalman and the two-state HMM are fit on the train months only. Surprise z-scores and `reference_vol_` are calibrated on the validation tail, not on the encoder-training bars. The test month is a causal backtest: `pos_t * ret_{t+1}` minus `fee_bps * 1e-4 * |pos_t - pos_{t-1}|`. The runs below use one seed.
+
+Gate 1 on BTC 5-minute bars for 2024, scored on the held-out test tail of that single training run: LeWM next-window vol R² 0.447 versus 0.368 for the raw-feature probe, and regime AUC 0.859 versus 0.835. The raw-feature probe is the Gate 1 baseline fit on the last raw row of the context window. This check is not the score of each walk-forward window.
+
+### Fees dominate at 5 minutes
+
+2024, six windows, same 6/1/1 schedule. At 4 bp every strategy × filter Sharpe is about -14 to -47. At 0 bp every strategy × filter is about 0 (absolute mean below 0.6, standard deviation across windows about 3-4). At 4 bp the ranking across filters mostly followed turnover. On this sample the strategies have no gross edge at 5 minutes: zero fees are a flat book, and 4 bp is that flat book after costs.
+
+### One-hour bars, 2022-01 through 2024-12
+
+Thirty windows, 4 bp. A complete month grid from 2022-01 through 2024-12 with this schedule has test months 2022-07 through 2024-12. `sharpe_mean` and `sharpe_std` are the mean and sample standard deviation of the 30 window Sharpes. `max_drawdown` is the worst window. `turnover` is the mean across windows. Those are the columns `summary.csv` writes.
+
+LeWM minus each baseline. Inside a window, seeds are averaged first; this run has one seed, so the window delta is that seed's Sharpe gap. "Ahead" counts windows where the gap is positive. The interval is the harness 95% bootstrap CI of the mean gap, resampling windows. It is shown because N is 30.
+
+| strategy | baseline | mean Sharpe diff | ahead | 95% CI |
+| --- | --- | --- | --- | --- |
+| mean_reversion | identity | +0.41 | 15/30 | [-0.21, 1.05] |
+| mean_reversion | kalman | +0.36 | 16/30 | [-0.32, 1.03] |
+| mean_reversion | hmm | +1.36 | 22/30 | [0.69, 2.11] |
+| momentum | identity | +0.39 | 18/30 | [-0.18, 0.94] |
+| momentum | kalman | +0.02 | 18/30 | [-0.61, 0.61] |
+| momentum | hmm | +0.52 | 21/30 | [-0.09, 1.08] |
+| stat_arb | identity | +0.73 | 21/30 | [0.09, 1.35] |
+| stat_arb | kalman | +0.58 | 21/30 | [-0.04, 1.21] |
+| stat_arb | hmm | +1.63 | 24/30 | [1.00, 2.32] |
+
+Absolute level, same 30 windows:
+
+| strategy | filter | sharpe_mean | sharpe_std | max_drawdown | turnover |
+| --- | --- | --- | --- | --- | --- |
+| mean_reversion | identity | -4.20 | 2.53 | 0.143 | 0.186 |
+| mean_reversion | kalman | -4.15 | 2.13 | 0.213 | 0.219 |
+| mean_reversion | hmm | -5.16 | 2.15 | 0.196 | 0.231 |
+| mean_reversion | lewm | -3.79 | 2.68 | 0.185 | 0.197 |
+| momentum | identity | -1.27 | 2.82 | 0.115 | 0.079 |
+| momentum | kalman | -0.90 | 2.88 | 0.161 | 0.097 |
+| momentum | hmm | -1.41 | 2.81 | 0.130 | 0.119 |
+| momentum | lewm | -0.88 | 3.12 | 0.104 | 0.075 |
+| stat_arb | identity | -4.41 | 2.76 | 0.142 | 0.156 |
+| stat_arb | kalman | -4.26 | 2.38 | 0.165 | 0.183 |
+| stat_arb | hmm | -5.31 | 2.46 | 0.176 | 0.196 |
+| stat_arb | lewm | -3.68 | 2.78 | 0.182 | 0.165 |
+
+### Interpretation
+
+LeWM beats the two-state HMM on mean reversion and on stat-arb: those two mean gaps have bootstrap intervals above zero (+1.36, 22/30, [0.69, 2.11] and +1.63, 24/30, [1.00, 2.32]). It also beats identity on stat-arb (+0.73, 21/30, [0.09, 1.35]). Against Kalman, and on momentum against every baseline, the intervals include zero. Mean reversion versus identity also includes zero (+0.41, 15/30, [-0.21, 1.05]). Those gaps are not distinguishable from noise on this sample.
+
+No strategy is profitable after the 4 bp fee. Every absolute mean Sharpe is negative, including LeWM's best cell (momentum, -0.88). The filter changes average monthly Sharpe. It does not supply a positive edge. Read that as risk control, including when the overlay pauses or scales the book down, rather than as raw alpha.
+
+The edge that does show up is in that average monthly Sharpe, not in max drawdown. LeWM's worst-window drawdown is higher than identity for mean reversion (0.185 vs 0.143) and for stat-arb (0.182 vs 0.142). On momentum it is slightly lower (0.104 vs 0.115).
+
+Caveats. One seed and one symbol. Nine comparisons (3 strategies × 3 baselines) with no multiple-testing correction, so a single interval above zero is not a family-wise result. Train windows overlap by five months, and the window deltas are serially correlated. The bootstrap resamples them as if they were independent, so the intervals are somewhat optimistic. The strategies are the three simple books in this harness. The cost model is the proportional fee only: no slippage and no funding.
+
+### Plots
+
+`scripts/plot_walk_forward.py` reads a `windows.csv` from this harness and writes two figures per strategy: a grouped bar chart of the per-window LeWM-minus-baseline Sharpe, and the cumulative sum of those deltas. Generate them from the real CSV. The images are not in the repo.
+
+```bash
+python scripts/plot_walk_forward.py --windows /path/to/windows.csv --out docs/figures
+```
+
+### Next steps
+
+- More than one seed.
+- ETHUSDT, still one symbol per run.
+- A block bootstrap, and a multiple-testing correction for the nine comparisons.
+- Slippage and funding on top of the proportional fee.
+- Stronger strategies than the three books in this harness.
+- GPU-vectorized scoring of the causal replay.
