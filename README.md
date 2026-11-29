@@ -29,7 +29,7 @@ Each filter keeps its own raw surprise, then `fit` replays the training frame an
 
 1. If `regime_cutoff` is set and `regime_prob` exceeds it, the position is `0`. Mean reversion, `spread_reversion`, and `pairs_stat_arb` default to `0.85`, because a high-vol trend is where those books get run over. Momentum defaults to no cutoff, because that is when it is supposed to stay on.
 2. Otherwise the raw signal is multiplied by `1 / (1 + surprise_scale * max(0, surprise - threshold))`.
-3. If a volatility target is active, the result is multiplied by `min(1, target_vol / max(pred_vol, eps))`. Set `target_vol` on the strategy to force one number. Leave it unset and the backtester uses that filter's median training `pred_vol`, so Identity, Kalman, HMM, and later LeWM share the sizing rule without sharing units.
+3. If a volatility target is active, the result is multiplied by `min(1, target_vol / max(pred_vol, eps))`. Set `target_vol` on the strategy to force one number. Leave it unset and the backtester uses that filter's median training `pred_vol`, so Identity, Kalman, HMM, and LeWM share the sizing rule without sharing units.
 
 The backtester clips the published position to `[-1, 1]`.
 
