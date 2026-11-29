@@ -89,6 +89,22 @@ def periods_per_year(interval: str) -> float:
     return 365.0 * 24.0 * 60.0 / minutes
 
 
+def equity_rth_periods_per_year(interval: str) -> float:
+    """Bar count in a 252-day US equity regular session.
+
+    A session is 390 minutes (9:30–16:00 ET). 30-minute bars are
+    ``252 * 13 = 3276``. Daily bars are ``252``.
+    """
+
+    if interval not in _INTERVAL_MINUTES:
+        known = ", ".join(sorted(_INTERVAL_MINUTES))
+        raise ValueError(f"unsupported interval {interval!r}; expected one of {known}")
+    if interval == "1d":
+        return 252.0
+    minutes = _INTERVAL_MINUTES[interval]
+    return 252.0 * 390.0 / float(minutes)
+
+
 def kline_zip_url(symbol: str, interval: str, year: int, month: int) -> str:
     """Public archive URL for one monthly USDⓈ-M kline zip."""
 

@@ -8,6 +8,7 @@ Example (Kaggle T4)::
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -16,8 +17,17 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from lewm_harness.data.binance import assert_single_symbol, load_aligned_pair, load_ohlcv_parquet
+from lewm_harness.engine.holdout import (
+    assert_dev_frame_has_no_holdout,
+    current_head,
+    prepare_holdout_run,
+    write_holdout_manifest,
+)
 from lewm_harness.engine.monthly_walk import PairSpec, run_monthly_walk_forward
 from lewm_harness.world_model.train import TrainConfig, resolve_device
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_STRATEGY_CHOICES = ("mean_reversion", "momentum", "spread_reversion")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -49,9 +59,25 @@ def main(argv: list[str] | None = None) -> None:
         default="every_bar",
         help="Refresh overlay multipliers every bar, or freeze them at entry",
     )
+    parser.add_argument(
+        "--session",
+        choices=("crypto_24x7", "us_equity_rth"),
+        default="crypto_24x7",
+    )
+    parser.add_argument(
+        "--strategies",
+        nargs="+",
+        choices=_STRATEGY_CHOICES,
+        default=None,
+        help="Subset of single-asset strategies (default: all three)",
+    )
+    parser.add_argument("--holdout", action="store_true")
+    parser.add_argument("--selection", default=None, help="phase5_selection.json for --holdout")
     args = parser.parse_args(argv)
     if (args.seq_len - 4) % 4 != 0:
         parser.error("--seq-len must satisfy (seq_len - 4) % 4 == 0 for the default patch size")
+    if args.holdout and not args.selection:
+        parser.error("--holdout requires --selection")
     if args.pair is None:
         if args.hedge_mode is not None or args.filter_on is not None:
             parser.error("--hedge-mode and --filter-on require --pair")
@@ -61,6 +87,8 @@ def main(argv: list[str] | None = None) -> None:
     else:
         if args.interval is None:
             parser.error("--pair requires --interval")
+        if args.strategies is not None:
+            parser.error("--strategies is not supported with --pair")
         frame = load_aligned_pair(args.data, args.pair[0], args.pair[1], args.interval)
         pair = PairSpec(
             symbol_a=args.pair[0],
@@ -69,6 +97,37 @@ def main(argv: list[str] | None = None) -> None:
             filter_on=args.filter_on or "spread",
             z_enter=args.z_enter,
             z_exit=args.z_exit,
+        )
+    strategies = list(args.strategies) if args.strategies is not None else None
+    cli_args = _cli_args_dict(args)
+    selection = None
+    if args.holdout:
+        frame, strategies, selection = prepare_holdout_run(
+            frame=frame,
+            selection_path=args.selection,
+            out_dir=args.out,
+            reuse_checkpoints=args.reuse_checkpoints,
+            strategies=strategies,
+            cli_args=cli_args,
+            repo_root=_REPO_ROOT,
+            train_months=args.train_months,
+            test_months=args.test_months,
+            step_months=args.step_months,
+        )
+        cli_args["strategies"] = strategies
+    else:
+        assert_dev_frame_has_no_holdout(frame, args.session)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "run_args.json").write_text(json.dumps(cli_args, sort_keys=True, indent=2) + "\n")
+    if args.holdout and selection is not None:
+        write_holdout_manifest(
+            out,
+            selection_path=args.selection,
+            selection=selection,
+            cli_args=cli_args,
+            frame=frame,
+            head_commit=current_head(_REPO_ROOT),
         )
     config = TrainConfig(
         epochs=args.epochs,
@@ -93,10 +152,43 @@ def main(argv: list[str] | None = None) -> None:
         pair=pair,
         overlay_ablation=args.overlay_ablation,
         overlay_sizing=args.overlay_sizing,
+        session=args.session,
+        strategies=strategies,
     )
     print(result.summary_text, end="")
     print(f"windows={result.windows_path}")
     print(f"summary={result.summary_path}")
+
+
+def _cli_args_dict(args: argparse.Namespace) -> dict:
+    return {
+        "data": args.data,
+        "device": args.device,
+        "amp": bool(args.amp),
+        "epochs": int(args.epochs),
+        "seeds": [int(seed) for seed in args.seeds],
+        "train_months": int(args.train_months),
+        "test_months": int(args.test_months),
+        "step_months": int(args.step_months),
+        "out": args.out,
+        "reuse_checkpoints": bool(args.reuse_checkpoints),
+        "pred_hop": int(args.pred_hop),
+        "patience": int(args.patience),
+        "seq_len": int(args.seq_len),
+        "fee_bps": float(args.fee_bps),
+        "interval": args.interval,
+        "pair": list(args.pair) if args.pair is not None else None,
+        "hedge_mode": args.hedge_mode,
+        "filter_on": args.filter_on,
+        "z_enter": float(args.z_enter),
+        "z_exit": float(args.z_exit),
+        "overlay_ablation": bool(args.overlay_ablation),
+        "overlay_sizing": args.overlay_sizing,
+        "session": args.session,
+        "strategies": list(args.strategies) if args.strategies is not None else None,
+        "holdout": bool(args.holdout),
+        "selection": args.selection,
+    }
 
 
 if __name__ == "__main__":

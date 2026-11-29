@@ -281,3 +281,73 @@ Scoring-only cells. Needs this Phase 4c branch merged first (`git checkout main`
 ```
 
 When the runs finish, click Save Version (Quick Save keeps `/kaggle/working` outputs) so the four output directories survive the session. Then download `summary.txt` and `windows.csv` from each.
+
+## Phase 5: QQQ pre-registered holdout
+
+Last LeWM step. No pairs. One claim on a new asset with a pre-registered 2025 holdout: on QQQ, the LeWM surprise-only overlay with `--overlay-sizing at_entry` improves a simple single-asset strategy versus (a) the same overlay driven by Identity and (b) the raw strategy.
+
+Full text, selection rule, pass bar, and prediction answers: [`prereg/phase5_qqq.md`](prereg/phase5_qqq.md).
+
+### Clock and cost
+
+- Alpaca SIP 30-minute RTH bars (`session=us_equity_rth`), `periods_per_year=3276` (`252 × 13`). Do not annualize with a 24/7 crypto clock.
+- Overnight/weekend gaps sit in the first bar of each day. That is intentional.
+- Primary cost is **1 bp** per unit `|Δposition|`. **0 bp** is a gross diagnostic only (no commission, spread, slippage, or funding in the model) and is never used for selection.
+
+### Results placeholder
+
+| stage | strategy | comparison | N | mean ΔSharpe | 95% CI | signs | decision |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| dev | TODO | lewm_surprise − identity_surprise | 30 | TODO | TODO | TODO | TODO |
+| dev | TODO | lewm_surprise − lewm_none | 30 | TODO | TODO | TODO | TODO |
+| holdout | TODO | TODO | 12 | TODO | TODO | TODO | TODO |
+
+### Kaggle cells
+
+GPU T4, Internet on, Alpaca secrets `ALPACA_API_KEY_ID` / `ALPACA_API_SECRET_KEY`. Do not download or score 2025 until cell 3 prints `PROCEED`.
+
+**Cell 1 — install and download 2022–2024 only**
+
+```text
+%cd /kaggle/working
+!test -d fin-lewm-harness || git clone https://github.com/Zachary-Szabo/fin-lewm-harness.git
+%cd /kaggle/working/fin-lewm-harness
+!git fetch origin && git checkout main && git pull && pip install -q -e ".[ml]"
+import os
+from kaggle_secrets import UserSecretsClient
+s = UserSecretsClient()
+os.environ["ALPACA_API_KEY_ID"] = s.get_secret("ALPACA_API_KEY_ID")
+os.environ["ALPACA_API_SECRET_KEY"] = s.get_secret("ALPACA_API_SECRET_KEY")
+!python scripts/download_alpaca.py --symbol QQQ --timeframe 30Min --start 2022-01 --end 2024-12 --out data/alpaca
+!git log -1 --format='prereg commit: %H %cd' -- prereg/phase5_qqq.md
+```
+
+**Cell 2 — dev walk-forward (trains LeWM; hours)**
+
+```text
+!python scripts/run_walk_forward.py --data data/alpaca/QQQ/30m --interval 30m --session us_equity_rth --strategies mean_reversion momentum --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --seq-len 16 --fee-bps 1 --overlay-ablation --overlay-sizing at_entry --out /kaggle/working/wf_qqq_30m_dev
+!mkdir -p /kaggle/working/wf_qqq_30m_dev_fee0 && cp -rn /kaggle/working/wf_qqq_30m_dev/checkpoints /kaggle/working/wf_qqq_30m_dev_fee0/
+!python scripts/run_walk_forward.py --data data/alpaca/QQQ/30m --interval 30m --session us_equity_rth --strategies mean_reversion momentum --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --seq-len 16 --fee-bps 0 --overlay-ablation --overlay-sizing at_entry --reuse-checkpoints --out /kaggle/working/wf_qqq_30m_dev_fee0
+!cat /kaggle/working/wf_qqq_30m_dev/summary.txt
+```
+
+Save Version after this cell. The fee-0 run is diagnostic only.
+
+**Cell 3 — selection (decides whether cell 4 runs)**
+
+```text
+!python scripts/phase5_select.py --dev-out /kaggle/working/wf_qqq_30m_dev --out /kaggle/working/phase5_selection.json
+!cat /kaggle/working/phase5_selection.json
+```
+
+If it prints `STOP`, do not run cell 4.
+
+**Cell 4 — 2025 holdout (once, only on PROCEED)**
+
+```text
+!python scripts/download_alpaca.py --symbol QQQ --timeframe 30Min --start 2025-01 --end 2025-12 --out data/alpaca --holdout
+!python scripts/run_walk_forward.py --data data/alpaca/QQQ/30m --interval 30m --session us_equity_rth --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --seq-len 16 --fee-bps 1 --overlay-ablation --overlay-sizing at_entry --holdout --selection /kaggle/working/phase5_selection.json --out /kaggle/working/wf_qqq_30m_holdout
+!cat /kaggle/working/wf_qqq_30m_holdout/summary.txt /kaggle/working/wf_qqq_30m_holdout/holdout_manifest.json
+```
+
+Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`.

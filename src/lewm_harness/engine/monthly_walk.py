@@ -17,7 +17,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from lewm_harness.data.binance import interval_milliseconds, periods_per_year
+from lewm_harness.data.binance import (
+    equity_rth_periods_per_year,
+    interval_milliseconds,
+    periods_per_year,
+)
 from lewm_harness.engine.backtester import run_backtest
 from lewm_harness.engine.metrics import (
     compute_metrics,
@@ -128,13 +132,20 @@ def month_labels(frame: pd.DataFrame) -> pd.Series:
     return pd.Series(stamps.tz_convert("UTC").tz_localize(None).to_period("M"), index=frame.index)
 
 
-def resolve_bar_clock(frame: pd.DataFrame, interval: str | None) -> tuple[float, float]:
+def resolve_bar_clock(
+    frame: pd.DataFrame,
+    interval: str | None,
+    session: str = "crypto_24x7",
+) -> tuple[float, float]:
     """Return ``(periods_per_year, bar_spacing_ms)`` from the median timestamp gap.
 
     When ``interval`` is set, its nominal length must agree with that gap
-    within 1%. Otherwise the annualization would not describe these bars.
+    within 1% (intraday). Daily equity bars allow a one-day median gap.
+    ``session="us_equity_rth"`` annualizes with ``252 * 390 / interval_minutes``.
     """
 
+    if session not in ("crypto_24x7", "us_equity_rth"):
+        raise ValueError("session must be 'crypto_24x7' or 'us_equity_rth'")
     if len(frame) < 3:
         raise ValueError("need at least 3 bars to measure spacing")
     spacing_ms = float(np.median(np.diff(frame["ts"].to_numpy(dtype=np.int64))))
@@ -145,12 +156,22 @@ def resolve_bar_clock(frame: pd.DataFrame, interval: str | None) -> tuple[float,
         chosen = str(frame.attrs["interval"])
     if chosen:
         expected = interval_milliseconds(chosen)
-        if abs(spacing_ms - expected) / expected > 0.01:
+        if chosen == "1d" and session == "us_equity_rth":
+            day_ms = 86_400_000.0
+            if abs(spacing_ms - day_ms) / day_ms > 0.5:
+                raise ValueError(
+                    f"--interval 1d expects ~1 day median spacing but found {spacing_ms:.3f} ms"
+                )
+        elif abs(spacing_ms - expected) / expected > 0.01:
             raise ValueError(
                 f"--interval {chosen} is {expected:.0f} ms but median bar spacing is {spacing_ms:.3f} ms"
             )
+        if session == "us_equity_rth":
+            return equity_rth_periods_per_year(chosen), spacing_ms
         return periods_per_year(chosen), spacing_ms
     minutes = spacing_ms / 60_000.0
+    if session == "us_equity_rth":
+        return 252.0 * 390.0 / minutes, spacing_ms
     return 365.0 * 24.0 * 60.0 / minutes, spacing_ms
 
 
@@ -170,6 +191,8 @@ def run_monthly_walk_forward(
     pair: PairSpec | None = None,
     overlay_ablation: bool = False,
     overlay_sizing: str = "every_bar",
+    session: str = "crypto_24x7",
+    strategies: list[str] | None = None,
 ) -> WalkForwardOutputs:
     """Train and score every rolling month window. Test months stay out of fit."""
 
@@ -177,32 +200,43 @@ def run_monthly_walk_forward(
         raise ValueError("month counts must be positive")
     if overlay_sizing not in ("every_bar", "at_entry"):
         raise ValueError("overlay_sizing must be 'every_bar' or 'at_entry'")
+    if session not in ("crypto_24x7", "us_equity_rth"):
+        raise ValueError("session must be 'crypto_24x7' or 'us_equity_rth'")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if pair is None:
         working = ensure_spread(frame)
-        strategies = _single_factories(overlay_sizing)
+        strategy_map = _single_factories(overlay_sizing)
+        if strategies is not None:
+            unknown = [name for name in strategies if name not in strategy_map]
+            if unknown:
+                raise ValueError(f"unknown strategies: {unknown}")
+            strategy_map = {name: strategy_map[name] for name in strategies}
+        strategies_run = strategy_map
         rolling_bars = None
     else:
+        if strategies is not None:
+            raise ValueError("--strategies is not supported with --pair")
         missing = {"ts", "close_a", "close_b", "ret_a", "ret_b"} - set(frame.columns)
         if missing:
             raise ValueError(f"pair frame is missing columns: {sorted(missing)}")
         working = frame
         rolling_bars = rolling_bars_for(working["ts"].to_numpy(), pair.rolling_days)
-        strategies = {"pairs_stat_arb": _pairs_factory(pair, rolling_bars, overlay_sizing)}
+        strategies_run = {"pairs_stat_arb": _pairs_factory(pair, rolling_bars, overlay_sizing)}
     labels = month_labels(working)
     months = list(dict.fromkeys(labels.tolist()))
     if len(months) < train_months + test_months:
         raise ValueError(
             f"need at least {train_months + test_months} months, found {len(months)}"
         )
-    bar_year, spacing_ms = resolve_bar_clock(working, interval)
+    bar_year, spacing_ms = resolve_bar_clock(working, interval, session=session)
     windows_path = out / "windows.csv"
     if not reuse_checkpoints and windows_path.exists():
         windows_path.unlink()
-    expected_rows = _expected_rows(len(strategies), overlay_ablation)
+    expected_rows = _expected_rows(len(strategies_run), overlay_ablation)
+    allowed = set(strategies_run)
     done = (
-        _completed_pairs(windows_path, expected_rows, fee_bps, overlay_sizing)
+        _completed_pairs(windows_path, expected_rows, fee_bps, overlay_sizing, allowed)
         if reuse_checkpoints
         else set()
     )
@@ -251,7 +285,7 @@ def run_monthly_walk_forward(
                 bar_year,
                 fee_bps,
                 device,
-                strategies,
+                strategies_run,
                 overlay_ablation,
                 overlay_sizing,
             )
@@ -263,7 +297,9 @@ def run_monthly_walk_forward(
     summary = _summarize(primary)
     summary_path = out / "summary.csv"
     _atomic_csv(summary, summary_path)
-    text = _format_summary(summary, _baseline_deltas(primary), bar_year, spacing_ms, pair)
+    text = _format_summary(
+        summary, _baseline_deltas(primary), bar_year, spacing_ms, pair, session=session
+    )
     if overlay_ablation:
         paired = _paired_ablation_deltas(windows)
         activity = _overlay_activity(windows)
@@ -572,12 +608,15 @@ def _format_summary(
     periods: float,
     spacing_ms: float,
     pair: PairSpec | None = None,
+    session: str = "crypto_24x7",
 ) -> str:
     headers = ["strategy", "filter", "sharpe_mean", "sharpe_std", "sharpe_p5", "max_drawdown", "turnover"]
     lines = [
         f"periods_per_year={periods:.6f}",
         f"bar_spacing_ms={spacing_ms:.6f}",
     ]
+    if session != "crypto_24x7":
+        lines.append(f"session={session}")
     if pair is not None:
         lines.append(
             f"pair={pair.symbol_a}/{pair.symbol_b} hedge={pair.hedge_mode} filter_on={pair.filter_on}"
@@ -1021,12 +1060,14 @@ def _completed_pairs(
     expected: int,
     fee_bps: float,
     overlay_sizing: str,
+    allowed_strategies: set[str] | None = None,
 ) -> set[tuple[int, int]]:
     """Return (window, seed) pairs that already match this scoring config.
 
     Checkpoint hashes ignore fee_bps and overlay_sizing (scoring-only). A prior
     run into the same ``--out`` with a different fee or sizing must still be
     rescored; older rows that lack those columns are never treated as done.
+    Rows that include a strategy outside ``allowed_strategies`` are not done.
     """
 
     if not path.is_file():
@@ -1045,6 +1086,10 @@ def _completed_pairs(
             continue
         if not (group["overlay_sizing"].astype(str) == overlay_sizing).all():
             continue
+        if allowed_strategies is not None:
+            present = set(group["strategy"].astype(str))
+            if not present.issubset(allowed_strategies):
+                continue
         done.add((int(window), int(seed)))
     return done
 
