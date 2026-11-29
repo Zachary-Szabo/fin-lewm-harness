@@ -60,12 +60,44 @@ def position_change_sizes(positions: np.ndarray) -> np.ndarray:
 
 
 def count_trades(positions: np.ndarray, *, eps: float = 0.0) -> int:
-    """Number of bars whose absolute position change exceeds ``eps``."""
+    """Number of bars whose absolute position change exceeds ``eps``.
+
+    This counts rebalances, including size changes while already invested.
+    """
 
     changes = position_change_sizes(positions)
     if changes.size == 0:
         return 0
     return int(np.sum(changes > eps))
+
+
+def book_magnitudes(positions: np.ndarray) -> np.ndarray:
+    """Absolute book size per bar. Two legs use ``|pos_a| + |pos_b|``."""
+
+    values = np.asarray(positions, dtype=np.float64)
+    if values.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    if values.ndim == 1:
+        return np.abs(values)
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    return np.abs(values).sum(axis=1)
+
+
+def count_entries(positions: np.ndarray, *, eps: float = 1e-12) -> int:
+    """Count flat-to-invested transitions of the book.
+
+    A bar is an entry when the previous absolute size is at most ``eps`` and
+    the current size exceeds ``eps``. The book starts flat. A direct sign
+    flip (for example ``+1`` to ``-1`` with no flat bar between) is not an
+    entry. Magnitudes at or below ``eps`` count as flat.
+    """
+
+    sizes = book_magnitudes(positions)
+    if sizes.size == 0:
+        return 0
+    previous = np.concatenate([[0.0], sizes[:-1]])
+    return int(np.sum((previous <= eps) & (sizes > eps)))
 
 
 def active_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:

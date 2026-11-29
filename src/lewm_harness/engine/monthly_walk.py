@@ -22,6 +22,7 @@ from lewm_harness.engine.backtester import run_backtest
 from lewm_harness.engine.metrics import (
     active_fraction,
     compute_metrics,
+    count_entries,
     count_trades,
     gross_exposure_mean,
     position_flat_fraction,
@@ -61,6 +62,7 @@ _WINDOW_COLUMNS = [
     "win_rate",
     "flat_fraction",
     "n_trades",
+    "n_entries",
     "active_fraction",
     "periods_per_year",
     "overlay",
@@ -71,6 +73,7 @@ _WINDOW_COLUMNS = [
     "train_spread_half_life",
     "gross_exposure_mean",
 ]
+_ABLATION_OVERLAYS = ("full", "regime", "surprise", "vol", "none")
 
 
 @dataclass(frozen=True)
@@ -200,7 +203,7 @@ def run_monthly_walk_forward(
         test_raw = working.loc[labels.isin(test_keys)].reset_index(drop=True)
         if pair is None:
             train_fit, test_score = train_raw, test_raw
-            pair_meta = _single_meta(overlay_ablation)
+            pair_meta = _single_meta()
         else:
             train_fit, test_score = build_pair_filter_frames(
                 train_raw,
@@ -209,7 +212,7 @@ def run_monthly_walk_forward(
                 filter_on=pair.filter_on,
                 rolling_bars=rolling_bars,
             )
-            pair_meta = _pair_meta(pair, train_raw, rolling_bars, overlay_ablation)
+            pair_meta = _pair_meta(pair, train_raw, rolling_bars)
         for seed in seeds:
             directory = out / "checkpoints" / f"w{window_id}_s{seed}"
             payload = _reuse_payload(config, train_raw, test_raw, seed, use_amp, pair_meta)
@@ -248,9 +251,17 @@ def run_monthly_walk_forward(
     summary_path = out / "summary.csv"
     _atomic_csv(summary, summary_path)
     text = _format_summary(summary, _baseline_deltas(primary), bar_year, spacing_ms, pair)
-    ablation_text = _format_ablation(windows)
-    if ablation_text:
-        text += "\n" + ablation_text
+    if overlay_ablation:
+        paired = _paired_ablation_deltas(windows)
+        activity = _overlay_activity(windows)
+        _atomic_csv(paired, out / "overlay_ablation_paired.csv")
+        _atomic_csv(activity, out / "overlay_activity.csv")
+        paired_text = _format_paired_ablation(paired)
+        activity_text = _format_overlay_activity(activity)
+        if paired_text:
+            text += "\n" + paired_text
+        if activity_text:
+            text += "\n" + activity_text
     _atomic_text(out / "summary.txt", text)
     return WalkForwardOutputs(windows_path, summary_path, text)
 
@@ -315,49 +326,104 @@ def _score_window(
     for filt in filters.values():
         filt.fit(train_df)
     rows: list[dict[str, object]] = []
-    overlays = ("full", "regime", "surprise", "vol") if overlay_ablation else ("full",)
+    overlays = _ABLATION_OVERLAYS if overlay_ablation else ("full",)
     for strategy_name, factory in strategies.items():
         for overlay in overlays:
+            if overlay == "none":
+                # Raw book: filter state does not move the position. Score once.
+                strategy = factory("none")
+                strategy.fit(train_df)
+                start_alpha, start_beta, persistence = _pair_start_state(strategy)
+                filters["identity"].reset()
+                result = run_backtest(test_df, filters["identity"], strategy, fee_bps=fee_bps)
+                end_beta = _pair_end_beta(strategy)
+                template = _result_row(
+                    window_id,
+                    seed,
+                    strategy_name,
+                    "identity",
+                    "none",
+                    periods,
+                    strategy,
+                    result,
+                    start_alpha,
+                    start_beta,
+                    end_beta,
+                    persistence,
+                )
+                for filter_name in filters:
+                    row = dict(template)
+                    row["filter"] = filter_name
+                    rows.append(row)
+                continue
             for filter_name, filt in filters.items():
-                if overlay != "full" and filter_name != "lewm":
-                    continue
                 filt.reset()
                 strategy = factory(overlay)
                 strategy.fit(train_df)
                 start_alpha, start_beta, persistence = _pair_start_state(strategy)
                 result = run_backtest(test_df, filt, strategy, fee_bps=fee_bps)
-                metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
                 end_beta = _pair_end_beta(strategy)
-                trades = count_trades(result.positions)
                 rows.append(
-                    {
-                        "window": window_id,
-                        "seed": seed,
-                        "strategy": strategy_name,
-                        "filter": filter_name,
-                        "sharpe": metrics.sharpe,
-                        "total_return": metrics.total_return,
-                        "max_drawdown": metrics.max_drawdown,
-                        "turnover": metrics.turnover,
-                        "win_rate": metrics.win_rate,
-                        "flat_fraction": position_flat_fraction(result.positions),
-                        "n_trades": trades,
-                        "active_fraction": active_fraction(result.positions),
-                        "periods_per_year": periods,
-                        "overlay": overlay,
-                        "hedge_alpha": start_alpha,
-                        "hedge_beta": start_beta,
-                        "beta_end": end_beta,
-                        "train_spread_adf": persistence["adf_stat"],
-                        "train_spread_half_life": persistence["half_life"],
-                        "gross_exposure_mean": (
-                            gross_exposure_mean(result.positions)
-                            if getattr(strategy, "trades_two_legs", False)
-                            else float("nan")
-                        ),
-                    }
+                    _result_row(
+                        window_id,
+                        seed,
+                        strategy_name,
+                        filter_name,
+                        _overlay_row_label(strategy_name, filter_name, overlay),
+                        periods,
+                        strategy,
+                        result,
+                        start_alpha,
+                        start_beta,
+                        end_beta,
+                        persistence,
+                    )
                 )
     return rows
+
+
+def _result_row(
+    window_id: int,
+    seed: int,
+    strategy_name: str,
+    filter_name: str,
+    overlay: str,
+    periods: float,
+    strategy,
+    result,
+    start_alpha: float,
+    start_beta: float,
+    end_beta: float,
+    persistence: dict[str, float],
+) -> dict[str, object]:
+    metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
+    return {
+        "window": window_id,
+        "seed": seed,
+        "strategy": strategy_name,
+        "filter": filter_name,
+        "sharpe": metrics.sharpe,
+        "total_return": metrics.total_return,
+        "max_drawdown": metrics.max_drawdown,
+        "turnover": metrics.turnover,
+        "win_rate": metrics.win_rate,
+        "flat_fraction": position_flat_fraction(result.positions),
+        "n_trades": count_trades(result.positions),
+        "n_entries": count_entries(result.positions),
+        "active_fraction": active_fraction(result.positions),
+        "periods_per_year": periods,
+        "overlay": overlay,
+        "hedge_alpha": start_alpha,
+        "hedge_beta": start_beta,
+        "beta_end": end_beta,
+        "train_spread_adf": persistence["adf_stat"],
+        "train_spread_half_life": persistence["half_life"],
+        "gross_exposure_mean": (
+            gross_exposure_mean(result.positions)
+            if getattr(strategy, "trades_two_legs", False)
+            else float("nan")
+        ),
+    }
 
 
 def _pair_start_state(strategy) -> tuple[float, float, dict[str, float]]:
@@ -530,26 +596,273 @@ def _format_summary(
     return "\n".join(lines) + "\n"
 
 
-def _format_ablation(windows: pd.DataFrame) -> str:
+def _overlay_row_label(strategy: str, filter_name: str, overlay: str) -> str:
+    """Label regime variants that cannot fire a pause."""
+
+    if overlay != "regime":
+        return overlay
+    if strategy == "momentum":
+        return "regime(none)"
+    if filter_name in ("identity", "kalman"):
+        return "regime(no-op)"
+    return "regime"
+
+
+def _canonical_overlay(label: str) -> str:
+    text = str(label)
+    if text.startswith("regime"):
+        return "regime"
+    return text
+
+
+def _paired_ablation_deltas(
+    windows: pd.DataFrame,
+    n_boot: int = 2000,
+    seed: int = 0,
+    tie_tol: float = _TIE_TOL,
+) -> pd.DataFrame:
+    """Same-overlay LeWM gaps, and each filter's variant versus full and none.
+
+    CSV ``comparison`` strings are ``left - right`` Sharpe (and return) deltas.
+    For the whole-overlay contrast the row is ``f_full - f_none`` so a positive
+    mean means the full overlay beat the raw book. Partial variants keep
+    ``f_v - f_full`` and ``f_v - f_none``.
+    """
+
     if windows.empty or "overlay" not in windows.columns:
+        return pd.DataFrame()
+    frame = windows.copy()
+    frame["overlay_key"] = frame["overlay"].map(_canonical_overlay)
+    rows: list[dict[str, object]] = []
+    for strategy, group in frame.groupby("strategy", sort=False):
+        keys = [key for key in _ABLATION_OVERLAYS if key in set(group["overlay_key"])]
+        for key in keys:
+            subset = group[group["overlay_key"] == key]
+            sharpe = subset.groupby(["window", "filter"], sort=False)["sharpe"].mean().unstack("filter")
+            returns = (
+                subset.groupby(["window", "filter"], sort=False)["total_return"].mean().unstack("filter")
+            )
+            if "lewm" in sharpe.columns:
+                for baseline in _BASELINES:
+                    if baseline not in sharpe.columns:
+                        continue
+                    rows.append(
+                        _delta_record(
+                            strategy=str(strategy),
+                            comparison=f"lewm_{key} - {baseline}_{key}",
+                            left=sharpe["lewm"],
+                            right=sharpe[baseline],
+                            left_ret=returns.get("lewm"),
+                            right_ret=returns.get(baseline),
+                            seed=seed,
+                            n_boot=n_boot,
+                            tie_tol=tie_tol,
+                            overlay=key,
+                        )
+                    )
+        full = group[group["overlay_key"] == "full"]
+        none = group[group["overlay_key"] == "none"]
+        full_sharpe = full.groupby(["window", "filter"], sort=False)["sharpe"].mean().unstack("filter")
+        full_ret = full.groupby(["window", "filter"], sort=False)["total_return"].mean().unstack("filter")
+        none_sharpe = none.groupby(["window", "filter"], sort=False)["sharpe"].mean().unstack("filter")
+        none_ret = none.groupby(["window", "filter"], sort=False)["total_return"].mean().unstack("filter")
+        for key in keys:
+            if key == "full":
+                continue
+            subset = group[group["overlay_key"] == key]
+            sharpe = subset.groupby(["window", "filter"], sort=False)["sharpe"].mean().unstack("filter")
+            returns = (
+                subset.groupby(["window", "filter"], sort=False)["total_return"].mean().unstack("filter")
+            )
+            for filt in _FILTERS:
+                if filt not in sharpe.columns:
+                    continue
+                if key == "none":
+                    if filt in full_sharpe.columns and filt in none_sharpe.columns:
+                        rows.append(
+                            _delta_record(
+                                strategy=str(strategy),
+                                comparison=f"{filt}_full - {filt}_none",
+                                left=full_sharpe[filt],
+                                right=none_sharpe[filt],
+                                left_ret=full_ret.get(filt),
+                                right_ret=none_ret.get(filt),
+                                seed=seed,
+                                n_boot=n_boot,
+                                tie_tol=tie_tol,
+                                overlay=key,
+                            )
+                        )
+                    continue
+                if filt in full_sharpe.columns:
+                    rows.append(
+                        _delta_record(
+                            strategy=str(strategy),
+                            comparison=f"{filt}_{key} - {filt}_full",
+                            left=sharpe[filt],
+                            right=full_sharpe[filt],
+                            left_ret=returns.get(filt),
+                            right_ret=full_ret.get(filt),
+                            seed=seed,
+                            n_boot=n_boot,
+                            tie_tol=tie_tol,
+                            overlay=key,
+                        )
+                    )
+                if filt in none_sharpe.columns:
+                    rows.append(
+                        _delta_record(
+                            strategy=str(strategy),
+                            comparison=f"{filt}_{key} - {filt}_none",
+                            left=sharpe[filt],
+                            right=none_sharpe[filt],
+                            left_ret=returns.get(filt),
+                            right_ret=none_ret.get(filt),
+                            seed=seed,
+                            n_boot=n_boot,
+                            tie_tol=tie_tol,
+                            overlay=key,
+                        )
+                    )
+    return pd.DataFrame(rows)
+
+
+def _comparison_rng(seed: int, strategy: str, comparison: str) -> np.random.Generator:
+    digest = hashlib.sha256(f"{seed}:{strategy}:{comparison}".encode()).digest()
+    return np.random.default_rng(int.from_bytes(digest[:8], "little"))
+
+
+def _delta_record(
+    *,
+    strategy: str,
+    comparison: str,
+    left: pd.Series,
+    right: pd.Series,
+    left_ret,
+    right_ret,
+    seed: int,
+    n_boot: int,
+    tie_tol: float,
+    overlay: str,
+) -> dict[str, object]:
+    aligned = pd.concat([left.rename("left"), right.rename("right")], axis=1).dropna()
+    delta = (aligned["left"] - aligned["right"]).to_numpy(dtype=np.float64)
+    window_ids = [int(index) for index in aligned.index.to_numpy()]
+    n_windows = int(len(aligned))
+    n_positive, n_negative, n_zero = _sign_counts(delta, tie_tol=tie_tol)
+    return_delta = float("nan")
+    if left_ret is not None and right_ret is not None:
+        ret_aligned = pd.concat([left_ret.rename("left"), right_ret.rename("right")], axis=1).dropna()
+        if not ret_aligned.empty:
+            return_delta = float((ret_aligned["left"] - ret_aligned["right"]).mean())
+    record = {
+        "strategy": strategy,
+        "overlay": overlay,
+        "comparison": comparison,
+        "n_windows": n_windows,
+        "delta_mean": float(delta.mean()) if delta.size else float("nan"),
+        "return_delta_mean": return_delta,
+        "n_positive": n_positive,
+        "n_negative": n_negative,
+        "n_zero": n_zero,
+        "per_window": json.dumps(
+            [{"window": window, "delta": float(value)} for window, value in zip(window_ids, delta)]
+        ),
+        "ci_low": float("nan"),
+        "ci_high": float("nan"),
+    }
+    if n_windows >= 8 and delta.size:
+        rng = _comparison_rng(seed, strategy, comparison)
+        draws = rng.choice(delta, size=(n_boot, delta.size), replace=True).mean(axis=1)
+        record["ci_low"] = float(np.quantile(draws, 0.025))
+        record["ci_high"] = float(np.quantile(draws, 0.975))
+    return record
+
+
+def _overlay_activity(windows: pd.DataFrame) -> pd.DataFrame:
+    if windows.empty:
+        return pd.DataFrame()
+    records = []
+    for (strategy, filt, overlay), group in windows.groupby(
+        ["strategy", "filter", "overlay"], sort=False
+    ):
+        records.append(
+            {
+                "strategy": strategy,
+                "filter": filt,
+                "overlay": overlay,
+                "turnover": float(group["turnover"].mean()),
+                "active_fraction": float(group["active_fraction"].mean()),
+                "total_return": float(group["total_return"].mean()),
+                "gross_exposure_mean": float(group["gross_exposure_mean"].mean()),
+                "n_trades": float(group["n_trades"].mean()),
+                "n_entries": float(group["n_entries"].mean()),
+            }
+        )
+    return pd.DataFrame(records)
+
+
+def _format_paired_ablation(paired: pd.DataFrame) -> str:
+    if paired.empty:
         return ""
-    subset = windows[(windows["filter"] == "lewm") & (windows["overlay"].astype(str) != "full")]
-    if subset.empty:
-        return ""
-    lines = ["overlay_ablation"]
-    grouped = subset.groupby(["strategy", "overlay"], sort=False)["sharpe"].mean()
-    for (strategy, overlay), value in grouped.items():
-        label = _ablation_label(str(strategy), str(overlay))
-        lines.append(f"{strategy} lewm {label} sharpe_mean={float(value):.4f}")
+    lines = ["overlay_ablation_paired"]
+    none_cross = paired["comparison"].astype(str).str.fullmatch(r"lewm_none - .+_none")
+    printed = paired.loc[~none_cross] if none_cross.any() else paired
+    if none_cross.any():
+        lines.append(
+            "lewm_none - <baseline>_none: identical by construction "
+            "(raw book scored once and reused across filters; see CSV)"
+        )
+    for _, row in printed.iterrows():
+        entries = json.loads(row["per_window"])
+        rendered = ", ".join(f"w{int(item['window'])}={float(item['delta']):.4f}" for item in entries)
+        lines.append(
+            f"{row['strategy']}: {row['comparison']} N={int(row['n_windows'])} "
+            f"mean={row['delta_mean']:.4f} "
+            f"return_mean={float(row['return_delta_mean']):.6f} "
+            f"signs +{int(row['n_positive'])}/-{int(row['n_negative'])}/0={int(row['n_zero'])} "
+            f"(ties within {_TIE_TOL:g} counted as 0)"
+        )
+        lines.append(f"  per-window deltas: {rendered}")
+        if int(row["n_windows"]) >= 8 and np.isfinite(row["ci_low"]):
+            lines.append(f"  95% CI [{row['ci_low']:.4f}, {row['ci_high']:.4f}]")
+        else:
+            lines.append("  bootstrap CI skipped (N < 8)")
     return "\n".join(lines) + "\n"
 
 
-def _ablation_label(strategy: str, overlay: str) -> str:
-    """Momentum has no regime cutoff, so the regime ablation is a no-op overlay."""
-
-    if overlay == "regime" and strategy == "momentum":
-        return "regime(none)"
-    return overlay
+def _format_overlay_activity(activity: pd.DataFrame) -> str:
+    if activity.empty:
+        return ""
+    headers = [
+        "strategy",
+        "filter",
+        "overlay",
+        "turnover",
+        "active_fraction",
+        "total_return",
+        "gross_exposure_mean",
+        "n_trades",
+        "n_entries",
+    ]
+    lines = ["overlay_activity", "  ".join(f"{name:>18}" for name in headers)]
+    for _, row in activity.iterrows():
+        lines.append(
+            "  ".join(
+                [
+                    f"{row['strategy']:>18}",
+                    f"{row['filter']:>18}",
+                    f"{row['overlay']:>18}",
+                    f"{row['turnover']:18.4f}",
+                    f"{row['active_fraction']:18.4f}",
+                    f"{row['total_return']:18.6f}",
+                    f"{row['gross_exposure_mean']:18.4f}",
+                    f"{row['n_trades']:18.2f}",
+                    f"{row['n_entries']:18.2f}",
+                ]
+            )
+        )
+    return "\n".join(lines) + "\n"
 
 
 def _reuse_payload(
@@ -570,7 +883,7 @@ def _reuse_payload(
         "seed": int(seed),
         "amp": bool(use_amp),
     }
-    body.update(pair_meta or _single_meta(False))
+    body.update(pair_meta or _single_meta())
     body["train_config"]["seed"] = int(seed)
     body["train_config"]["amp"] = bool(use_amp)
     body["train_config"]["train_frac"] = 1.0
@@ -578,7 +891,9 @@ def _reuse_payload(
     return body
 
 
-def _single_meta(overlay_ablation: bool) -> dict:
+def _single_meta() -> dict:
+    # Ablation is scoring-only; keep it out of the checkpoint hash so a Phase 4
+    # train directory can be reused under --overlay-ablation.
     return {
         "symbol_a": None,
         "symbol_b": None,
@@ -587,13 +902,12 @@ def _single_meta(overlay_ablation: bool) -> dict:
         "z_enter": None,
         "z_exit": None,
         "rolling_bars": None,
-        "overlay_ablation": bool(overlay_ablation),
         "leg_a_fingerprint": None,
         "leg_b_fingerprint": None,
     }
 
 
-def _pair_meta(spec: PairSpec, train_df: pd.DataFrame, rolling_bars: int, overlay_ablation: bool) -> dict:
+def _pair_meta(spec: PairSpec, train_df: pd.DataFrame, rolling_bars: int) -> dict:
     leg_a = _fingerprint_columns(
         train_df, ("ts", "open_a", "high_a", "low_a", "close_a", "volume_a", "ret_a")
     )
@@ -608,7 +922,6 @@ def _pair_meta(spec: PairSpec, train_df: pd.DataFrame, rolling_bars: int, overla
         "z_enter": spec.z_enter,
         "z_exit": spec.z_exit,
         "rolling_bars": int(rolling_bars),
-        "overlay_ablation": bool(overlay_ablation),
         "leg_a_fingerprint": leg_a,
         "leg_b_fingerprint": leg_b,
         "data_fingerprint": _hash({"a": leg_a, "b": leg_b}),
@@ -621,7 +934,21 @@ def _config_matches(directory: Path, payload: dict) -> bool:
     if not path.is_file() or not best.is_file():
         return False
     saved = json.loads(path.read_text())
-    return saved.get("hash") == payload["hash"]
+    saved_hash = saved.get("hash")
+    if saved_hash == payload["hash"]:
+        return True
+    # Phase 4 (main 633b8f5) hashed overlay_ablation into the body even though
+    # that flag never affected training. Accept those legacy hashes so a finished
+    # Phase 4 checkpoint directory can be re-scored under --overlay-ablation
+    # without retraining. Train config, seed, amp, window timestamps, fingerprints,
+    # and pair knobs still have to match via the rebuilt body.
+    body = {key: value for key, value in payload.items() if key != "hash"}
+    for flag in (False, True):
+        legacy = dict(body)
+        legacy["overlay_ablation"] = bool(flag)
+        if saved_hash == _hash(legacy):
+            return True
+    return False
 
 
 def _fingerprint(frame: pd.DataFrame) -> str:
@@ -647,10 +974,9 @@ def _hash(payload: dict) -> str:
 
 
 def _expected_rows(n_strategies: int, overlay_ablation: bool) -> int:
-    rows = n_strategies * len(_FILTERS)
     if overlay_ablation:
-        rows += n_strategies * 3
-    return rows
+        return n_strategies * len(_FILTERS) * len(_ABLATION_OVERLAYS)
+    return n_strategies * len(_FILTERS)
 
 
 def _completed_pairs(path: Path, expected: int) -> set[tuple[int, int]]:
@@ -670,6 +996,8 @@ def _overlay_kwargs(mode: str, regime_cutoff: float | None) -> dict:
         return {"regime_cutoff": None, "surprise_scale": 1.0, "vol_overlay": False}
     if mode == "vol":
         return {"regime_cutoff": None, "surprise_scale": 0.0, "vol_overlay": True}
+    if mode == "none":
+        return {"surprise_scale": 0.0, "vol_overlay": False, "regime_cutoff": None}
     raise ValueError(f"unknown overlay {mode!r}")
 
 
