@@ -75,6 +75,7 @@ def run_monte_carlo(
         filt = filter_factory()
         strategy = strategy_factory()
         filt.fit(path.iloc[:cut])
+        strategy.fit(path.iloc[:cut])
         result = run_backtest(path.iloc[cut:], filt, strategy, fee_bps=fee_bps)
         metrics = compute_metrics(
             result.pnl,

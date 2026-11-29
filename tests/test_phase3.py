@@ -151,7 +151,7 @@ def test_synthetic_walk_forward_script_finishes(tmp_path: Path) -> None:
     assert "bar_spacing_ms=" in summary
     windows = pd.read_csv(out / "windows.csv")
     assert set(windows["filter"]) == {"identity", "kalman", "hmm", "lewm"}
-    assert set(windows["strategy"]) == {"mean_reversion", "momentum", "stat_arb"}
+    assert set(windows["strategy"]) == {"mean_reversion", "momentum", "spread_reversion"}
     assert "flat_fraction" in windows.columns
 
 

@@ -16,13 +16,21 @@ class Bar:
     ``ret`` is the simple return that *ended* at this bar
     (``close_t / close_{t-1} - 1``), not the forward return the position
     is about to earn. ``extras`` carries contemporaneous features such as
-    a pairs spread. It is ``None`` when the series has no extra columns.
+    a precomputed spread. It is ``None`` when the series has no extra columns.
+
+    ``close_a``, ``close_b``, ``ret_a``, and ``ret_b`` are set only for a
+    two-leg book. They are the legs at this timestamp. A scalar strategy
+    leaves them ``None`` and keeps using ``close`` and ``ret``.
     """
 
     ts: int
     close: float
     ret: float
     extras: dict[str, float] | None = None
+    close_a: float | None = None
+    close_b: float | None = None
+    ret_a: float | None = None
+    ret_b: float | None = None
 
 
 @dataclass(frozen=True)

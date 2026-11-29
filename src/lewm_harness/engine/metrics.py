@@ -29,6 +29,74 @@ class PerformanceMetrics:
     win_rate: float
 
 
+def position_flat_fraction(positions: np.ndarray) -> float:
+    """Fraction of decision bars where every leg is flat."""
+
+    values = np.asarray(positions)
+    if values.size == 0:
+        return 0.0
+    if values.ndim == 1:
+        return float(np.mean(values == 0.0))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    return float(np.mean(np.all(values == 0.0, axis=1)))
+
+
+def position_change_sizes(positions: np.ndarray) -> np.ndarray:
+    """Absolute turnover per decision bar, including the move off a flat start.
+
+    A scalar book is ``|d pos|``. A two-leg book is ``|d pos_a| + |d pos_b|``.
+    """
+
+    values = np.asarray(positions, dtype=np.float64)
+    if values.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    if values.ndim == 1:
+        return np.abs(np.diff(values, prepend=0.0))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    prepend = np.zeros((1, values.shape[1]), dtype=np.float64)
+    return np.abs(np.diff(values, axis=0, prepend=prepend)).sum(axis=1)
+
+
+def count_trades(positions: np.ndarray, *, eps: float = 0.0) -> int:
+    """Number of bars whose absolute position change exceeds ``eps``."""
+
+    changes = position_change_sizes(positions)
+    if changes.size == 0:
+        return 0
+    return int(np.sum(changes > eps))
+
+
+def active_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:
+    """Fraction of decision bars with a non-zero absolute position change."""
+
+    changes = position_change_sizes(positions)
+    if changes.size == 0:
+        return 0.0
+    return float(np.mean(changes > eps))
+
+
+def gross_exposure_mean(positions: np.ndarray) -> float:
+    """Mean absolute exposure. Two legs sum ``|pos_a| + |pos_b|``."""
+
+    values = np.asarray(positions, dtype=np.float64)
+    if values.size == 0:
+        return 0.0
+    if values.ndim == 1:
+        return float(np.mean(np.abs(values)))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    return float(np.mean(np.abs(values).sum(axis=1)))
+
+
+def _turnover(positions: np.ndarray) -> float:
+    """Mean absolute position change. Two legs add ``|d pos_a| + |d pos_b|``."""
+
+    changes = position_change_sizes(positions)
+    return float(changes.mean()) if changes.size else 0.0
+
+
 def compute_metrics(
     pnl_series: np.ndarray,
     pos_series: np.ndarray,
@@ -39,8 +107,12 @@ def compute_metrics(
 
     pnl = np.asarray(pnl_series, dtype=np.float64)
     positions = np.asarray(pos_series, dtype=np.float64)
-    if pnl.ndim != 1 or positions.ndim != 1:
-        raise ValueError("pnl_series and pos_series must be one-dimensional")
+    if pnl.ndim != 1:
+        raise ValueError("pnl_series must be one-dimensional")
+    if positions.ndim not in (1, 2):
+        raise ValueError("pos_series must be one-dimensional or one row per leg")
+    if positions.shape[0] != pnl.shape[0]:
+        raise ValueError("pos_series and pnl_series must have the same length")
     if periods_per_year <= 0.0:
         raise ValueError("periods_per_year must be positive")
     if pnl.size == 0:
@@ -57,8 +129,7 @@ def compute_metrics(
     denominator = np.where(peak > 0.0, peak, 1.0)
     max_drawdown = float(np.max((peak - equity) / denominator))
 
-    changes = np.abs(np.diff(positions, prepend=0.0))
-    turnover = float(changes.mean()) if changes.size else 0.0
+    turnover = _turnover(positions)
     active = pnl != 0.0
     if np.any(active):
         win_rate = float(np.mean(pnl[active] > 0.0))

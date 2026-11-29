@@ -29,7 +29,7 @@ from lewm_harness.filters.identity import IdentityFilter
 from lewm_harness.filters.kalman import KalmanFilter
 from lewm_harness.strategies.mean_reversion import MeanReversionStrategy
 from lewm_harness.strategies.momentum import MomentumStrategy
-from lewm_harness.strategies.stat_arb import StatArbStrategy
+from lewm_harness.strategies.stat_arb import SpreadReversionStrategy
 
 # Surprise is a training z-score, so one threshold applies to every filter.
 # Vol targeting is left unset and filled from each filter's median train pred_vol.
@@ -41,7 +41,7 @@ _SURPRISE = {
 _REGIME_CUTOFF = {
     "mean_reversion": 0.85,
     "momentum": None,
-    "stat_arb": 0.85,
+    "spread_reversion": 0.85,
 }
 
 _FILTERS = {
@@ -53,7 +53,7 @@ _FILTERS = {
 _STRATEGIES = {
     "mean_reversion": MeanReversionStrategy,
     "momentum": MomentumStrategy,
-    "stat_arb": StatArbStrategy,
+    "spread_reversion": SpreadReversionStrategy,
 }
 
 
@@ -67,7 +67,7 @@ def _strategy_factory(name: str):
 
 
 def _generator_for(strategy: str):
-    if strategy == "stat_arb":
+    if strategy == "spread_reversion":
         return generate_pair_series
     return generate_regime_series
 
@@ -167,9 +167,10 @@ def run(args: argparse.Namespace) -> str:
         f"Sharpe uses sqrt({args.periods_per_year:g}). "
         "Surprise is the train-set z-score; vol target is each filter's "
         "median training pred_vol. Regime pause at 0.85 for "
-        "mean_reversion and stat_arb; momentum pause is off.\n"
+        "mean_reversion and spread_reversion; momentum pause is off.\n"
         "mean_reversion and momentum use single-asset regime paths; "
-        "stat_arb uses cointegrated pair paths."
+        "spread_reversion fades the simulator log spread as one scalar position, "
+        "not the two-leg pairs book."
     )
     return header + "\n" + _format_table(rows)
 

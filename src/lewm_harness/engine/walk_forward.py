@@ -55,6 +55,7 @@ def run_walk_forward(
         filt = filter_factory()
         strategy = strategy_factory()
         filt.fit(train)
+        strategy.fit(train)
         fold = run_backtest(test, filt, strategy, fee_bps=fee_bps)
         pnl_parts.append(fold.pnl)
         position_parts.append(fold.positions)

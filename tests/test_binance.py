@@ -11,8 +11,10 @@ import pandas as pd
 import pytest
 
 from lewm_harness.data.binance import (
+    align_pair_frames,
     frame_from_klines,
     kline_zip_url,
+    load_aligned_pair,
     load_ohlcv_parquet,
     parse_kline_zip,
     periods_per_year,
@@ -86,6 +88,74 @@ def test_multi_month_concat_recomputes_boundary_return(tmp_path: Path) -> None:
     month_2.to_parquet(folder / "m2.parquet", index=False)
     loaded = load_ohlcv_parquet(folder, interval="5m")
     assert loaded["ret"].iloc[2] == close_m2_0 / close_m1_last - 1.0
+
+
+def _five_minute_leg(ts: np.ndarray, close: np.ndarray) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "ts": ts.astype(np.int64),
+            "open": close,
+            "high": close,
+            "low": close,
+            "close": close,
+            "volume": np.ones(len(close)),
+            "ret": np.zeros(len(close)),
+        }
+    )
+
+
+def test_aligned_pair_drops_a_missing_bar_and_does_not_fill() -> None:
+    step = 300_000
+    ts = np.arange(6) * step
+    close_a = np.array([100.0, 110.0, 999.0, 121.0, 130.0, 140.0])
+    close_b = np.array([50.0, 55.0, 60.0, 66.0, 70.0, 77.0])
+    leg_a = _five_minute_leg(ts, close_a)
+    keep = np.array([0, 1, 3, 4, 5])
+    leg_b = _five_minute_leg(ts[keep], close_b[keep])
+    aligned = align_pair_frames(leg_a, leg_b, interval="5m")
+    assert list(aligned["ts"]) == list(ts[keep])
+    assert 999.0 not in set(aligned["close_a"])
+    # The bar after the gap earns the ratio across the kept closes, not across 999.
+    gap = aligned["ts"].tolist().index(ts[3])
+    assert aligned["ret_a"].iloc[gap] == pytest.approx(121.0 / 110.0 - 1.0)
+    assert aligned["ret_b"].iloc[gap] == pytest.approx(66.0 / 55.0 - 1.0)
+
+
+def test_aligned_pair_rejects_duplicates_unsorted_and_spacing() -> None:
+    step = 300_000
+    ts = np.arange(4) * step
+    close = np.array([100.0, 101.0, 102.0, 103.0])
+    good = _five_minute_leg(ts, close)
+    duplicate = good.copy()
+    duplicate.loc[1, "ts"] = duplicate.loc[0, "ts"]
+    with pytest.raises(ValueError, match="duplicate timestamps"):
+        align_pair_frames(duplicate, good, interval="5m")
+    backwards = good.iloc[::-1].reset_index(drop=True)
+    with pytest.raises(ValueError, match="not strictly increasing"):
+        align_pair_frames(backwards, good, interval="5m")
+    hourly = good.copy()
+    hourly["ts"] = np.arange(4) * 3_600_000
+    with pytest.raises(ValueError, match="different median bar spacing"):
+        align_pair_frames(good, hourly)
+
+
+def test_pair_month_boundary_return_is_recomputed_for_both_legs(tmp_path: Path) -> None:
+    step = 300_000
+    ts_1 = np.arange(3) * step
+    ts_2 = ts_1[-1] + step + np.arange(3) * step
+    close_a = np.array([100.0, 110.0, 121.0, 133.1, 140.0, 150.0])
+    close_b = np.array([40.0, 44.0, 50.0, 55.0, 60.0, 66.0])
+    for symbol, close in (("BTCUSDT", close_a), ("ETHUSDT", close_b)):
+        folder = tmp_path / symbol / "5m"
+        folder.mkdir(parents=True)
+        _five_minute_leg(ts_1, close[:3]).to_parquet(folder / "m1.parquet", index=False)
+        second = _five_minute_leg(ts_2, close[3:])
+        second["ret"] = 0.0
+        second.to_parquet(folder / "m2.parquet", index=False)
+    loaded = load_aligned_pair(tmp_path, "BTCUSDT", "ETHUSDT", "5m")
+    assert loaded["ret_a"].iloc[3] == pytest.approx(133.1 / 121.0 - 1.0)
+    assert loaded["ret_b"].iloc[3] == pytest.approx(55.0 / 50.0 - 1.0)
+    assert list(loaded["ts"]) == list(np.concatenate([ts_1, ts_2]))
 
 
 def test_ret_matches_close_ratio() -> None:

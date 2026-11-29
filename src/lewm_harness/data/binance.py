@@ -182,6 +182,136 @@ def load_ohlcv_parquet(path: str | Path, interval: str | None = None) -> pd.Data
     return frame
 
 
+def load_aligned_pair(
+    data_root: str | Path,
+    symbol_a: str,
+    symbol_b: str,
+    interval: str,
+) -> pd.DataFrame:
+    """Inner-join two symbol caches on ``ts``. No forward-fill.
+
+    ``data_root`` is the parent cache (``data/binance``) with
+    ``SYMBOL/INTERVAL/*.parquet`` for both names. Each leg is checked for
+    duplicate or unsorted timestamps before the join. Returns are recomputed
+    from each leg's own close after the join, so a missing bar is dropped
+    rather than filled and the next return spans the gap.
+    """
+
+    if symbol_a == symbol_b:
+        raise ValueError("pair symbols must be different")
+    if interval not in _INTERVAL_MINUTES:
+        known = ", ".join(sorted(_INTERVAL_MINUTES))
+        raise ValueError(f"unsupported interval {interval!r}; expected one of {known}")
+    frame_a = _load_symbol_strict(data_root, symbol_a, interval)
+    frame_b = _load_symbol_strict(data_root, symbol_b, interval)
+    aligned = align_pair_frames(frame_a, frame_b, interval=interval)
+    aligned.attrs["symbols"] = (symbol_a, symbol_b)
+    return aligned
+
+
+def align_pair_frames(
+    frame_a: pd.DataFrame,
+    frame_b: pd.DataFrame,
+    interval: str | None = None,
+) -> pd.DataFrame:
+    """Inner-join two already-built legs. Reject bad clocks. Do not fill."""
+
+    _require_strict_time(frame_a, "leg A")
+    _require_strict_time(frame_b, "leg B")
+    space_a = _median_spacing(frame_a["ts"].to_numpy(dtype=np.int64))
+    space_b = _median_spacing(frame_b["ts"].to_numpy(dtype=np.int64))
+    if abs(space_a - space_b) / max(space_a, space_b) > 0.01:
+        raise ValueError(
+            f"legs have different median bar spacing: {space_a:.3f} ms vs {space_b:.3f} ms"
+        )
+    if interval is not None:
+        _spacing_matches_interval(space_a, interval, "leg A")
+        _spacing_matches_interval(space_b, interval, "leg B")
+    left = frame_a.rename(columns={column: f"{column}_a" for column in frame_a.columns if column != "ts"})
+    right = frame_b.rename(columns={column: f"{column}_b" for column in frame_b.columns if column != "ts"})
+    merged = left.merge(right, on="ts", how="inner")
+    if merged.empty:
+        raise ValueError("aligned pair is empty")
+    if merged["ts"].duplicated().any():
+        raise ValueError("duplicate timestamps after alignment")
+    if not np.all(np.diff(merged["ts"].to_numpy(dtype=np.int64)) > 0):
+        raise ValueError("aligned timestamps are not strictly increasing")
+    merged = merged.copy()
+    merged["ret_a"] = _simple_returns(merged["close_a"].to_numpy(dtype=np.float64))
+    merged["ret_b"] = _simple_returns(merged["close_b"].to_numpy(dtype=np.float64))
+    aligned_spacing = _median_spacing(merged["ts"].to_numpy(dtype=np.int64))
+    if interval is not None:
+        _spacing_matches_interval(aligned_spacing, interval, "aligned pair")
+        merged.attrs["interval"] = interval
+        merged.attrs["periods_per_year"] = periods_per_year(interval)
+    merged.attrs["bar_spacing_ms"] = aligned_spacing
+    return merged.reset_index(drop=True)
+
+
+def _load_symbol_strict(data_root: str | Path, symbol: str, interval: str) -> pd.DataFrame:
+    folder = Path(data_root) / symbol / interval
+    if not folder.is_dir():
+        raise FileNotFoundError(f"no kline directory {folder}")
+    files = sorted(folder.glob("*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"no parquet files under {folder}")
+    frames = []
+    for file in files:
+        raw = pd.read_parquet(file)
+        if "open_time" in raw.columns and "ts" not in raw.columns:
+            raw = raw.rename(columns={"open_time": "ts"})
+        if "ts" not in raw.columns or "close" not in raw.columns:
+            raise ValueError(f"{file} is missing ts or close")
+        frames.append(raw)
+    combined = pd.concat(frames, ignore_index=True)
+    _require_strict_time(combined, symbol)
+    price_columns = [name for name in ("open", "high", "low", "close", "volume") if name in combined.columns]
+    cleaned = combined.replace([np.inf, -np.inf], np.nan).dropna(subset=price_columns).reset_index(drop=True)
+    if len(cleaned) != len(combined):
+        raise ValueError(f"{symbol} has missing prices; refusing to fill them")
+    _require_strict_time(cleaned, symbol)
+    cleaned = cleaned.copy()
+    cleaned["ret"] = _simple_returns(cleaned["close"].to_numpy(dtype=np.float64))
+    return cleaned
+
+
+def _require_strict_time(frame: pd.DataFrame, name: str) -> None:
+    if "ts" not in frame.columns or "close" not in frame.columns:
+        raise ValueError(f"{name} is missing ts or close")
+    stamps = frame["ts"].to_numpy(dtype=np.int64)
+    if stamps.size < 3:
+        raise ValueError(f"{name} needs at least 3 bars")
+    diffs = np.diff(stamps)
+    if np.any(diffs == 0):
+        raise ValueError(f"{name} has duplicate timestamps")
+    if np.any(diffs < 0):
+        raise ValueError(f"{name} timestamps are not strictly increasing")
+
+
+def _median_spacing(stamps: np.ndarray) -> float:
+    diffs = np.diff(np.asarray(stamps, dtype=np.int64))
+    if diffs.size == 0 or np.any(diffs <= 0):
+        raise ValueError("timestamps are not strictly increasing")
+    return float(np.median(diffs))
+
+
+def _spacing_matches_interval(spacing_ms: float, interval: str, name: str) -> None:
+    expected = interval_milliseconds(interval)
+    if abs(spacing_ms - expected) / expected > 0.01:
+        raise ValueError(
+            f"--interval {interval} is {expected:.0f} ms but {name} median bar spacing is {spacing_ms:.3f} ms"
+        )
+
+
+def _simple_returns(close: np.ndarray) -> np.ndarray:
+    out = np.zeros(close.shape[0], dtype=np.float64)
+    if close.shape[0] > 1:
+        previous = close[:-1]
+        valid = previous != 0.0
+        out[1:] = np.where(valid, close[1:] / previous - 1.0, 0.0)
+    return out
+
+
 def download_monthly_klines(
     symbol: str,
     interval: str,

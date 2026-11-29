@@ -73,6 +73,40 @@ def test_fee_accounting_matches_the_causal_formula() -> None:
     np.testing.assert_allclose(result.positions, [0.5, -0.5, 0.0], atol=0.0, rtol=0.0)
 
 
+def test_two_leg_fee_charges_both_legs() -> None:
+    beta = 1.25
+    frame = _frame([0.0, 0.0, 0.0])
+    frame["close_a"] = frame["close"]
+    frame["close_b"] = frame["close"]
+    frame["ret_a"] = 0.0
+    frame["ret_b"] = 0.0
+
+    class _TwoLeg(Strategy):
+        trades_two_legs = True
+
+        def __init__(self) -> None:
+            super().__init__(surprise_scale=0.0, regime_cutoff=None, vol_overlay=False)
+            self._i = 0
+
+        def reset(self) -> None:
+            self._i = 0
+
+        def step(self, obs: Bar, state: FilterState) -> float:
+            del obs, state
+            self._i += 1
+            return 1.0 if self._i == 1 else 0.0
+
+        def leg_exposures(self, book: float) -> tuple[float, float]:
+            return float(book), float(-beta * book)
+
+    fee_bps = 10.0
+    result = run_backtest(frame, IdentityFilter(), _TwoLeg(), fee_bps=fee_bps)
+    fee = fee_bps * 1e-4 * (1.0 + abs(beta))
+    assert result.pnl[0] == pytest.approx(-fee)
+    np.testing.assert_allclose(result.positions[0], [1.0, -beta])
+    assert result.positions.shape == (2, 2)
+
+
 def test_positions_are_clipped_to_unit_interval() -> None:
     frame = _frame([0.0, 0.01, -0.02, 0.03])
     result = run_backtest(

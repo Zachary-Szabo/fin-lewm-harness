@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 import numpy as np
+import pandas as pd
 
 from lewm_harness.types import Bar, FilterState
 
@@ -39,6 +40,7 @@ class Strategy(ABC):
         regime_cutoff: float | None = None,
         target_vol: float | None = None,
         vol_eps: float = 1e-8,
+        vol_overlay: bool = True,
     ) -> None:
         if surprise_scale < 0.0:
             raise ValueError("surprise_scale must be non-negative")
@@ -53,15 +55,42 @@ class Strategy(ABC):
         self.regime_cutoff = None if regime_cutoff is None else float(regime_cutoff)
         self.target_vol = None if target_vol is None else float(target_vol)
         self.vol_eps = float(vol_eps)
+        self.vol_overlay = bool(vol_overlay)
         self._runtime_target_vol: float | None = None
+
+    def fit(self, train_df: pd.DataFrame) -> None:
+        """Estimate parameters from the training split only.
+
+        The default is a no-op. Walk-forward calls this on the train
+        months and then ``run_backtest`` on the test months. ``run_backtest``
+        does not call ``fit``, so a strategy cannot refit on the test slice.
+        """
+
+        del train_df
+
+    def leg_exposures(self, book: float) -> tuple[float, float] | None:
+        """Map a clipped book position to two legs, or ``None`` for one leg.
+
+        The scalar backtest ignores this. A two-leg book returns
+        ``(pos_a, pos_b)`` after ``apply_overlay`` has already scaled
+        ``book``.
+        """
+
+        del book
+        return None
 
     def bind_runtime_vol_target(self, reference_vol: float | None) -> None:
         """Select this run's inverse-vol target.
 
         ``target_vol`` is the caller's override. Otherwise a positive
         ``reference_vol`` from the fitted filter is the calibrated target.
+        ``vol_overlay=False`` leaves the multiplier at 1 so an ablation
+        can turn the vol leg off without changing the default.
         """
 
+        if not self.vol_overlay:
+            self._runtime_target_vol = None
+            return
         if self.target_vol is not None:
             self._runtime_target_vol = self.target_vol
         elif reference_vol is not None and reference_vol > 0.0:
