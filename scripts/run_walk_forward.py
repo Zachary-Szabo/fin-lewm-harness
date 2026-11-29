@@ -43,6 +43,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--z-enter", type=float, default=2.0)
     parser.add_argument("--z-exit", type=float, default=0.5)
     parser.add_argument("--overlay-ablation", action="store_true")
+    parser.add_argument(
+        "--overlay-sizing",
+        choices=("every_bar", "at_entry"),
+        default="every_bar",
+        help="Refresh overlay multipliers every bar, or freeze them at entry",
+    )
     args = parser.parse_args(argv)
     if (args.seq_len - 4) % 4 != 0:
         parser.error("--seq-len must satisfy (seq_len - 4) % 4 == 0 for the default patch size")
@@ -86,6 +92,7 @@ def main(argv: list[str] | None = None) -> None:
         reuse_checkpoints=args.reuse_checkpoints,
         pair=pair,
         overlay_ablation=args.overlay_ablation,
+        overlay_sizing=args.overlay_sizing,
     )
     print(result.summary_text, end="")
     print(f"windows={result.windows_path}")

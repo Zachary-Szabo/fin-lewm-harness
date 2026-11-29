@@ -84,6 +84,7 @@ def run_backtest(
 
     filt.reset()
     strategy.reset()
+    strategy._reset_overlay_state()
     strategy.bind_runtime_vol_target(getattr(filt, "reference_vol_", None))
     n_decisions = n_rows - 1
     positions = np.zeros((n_decisions, 2) if two_leg else n_decisions, dtype=np.float64)
