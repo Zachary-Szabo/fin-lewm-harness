@@ -23,11 +23,11 @@ from lewm_harness.filters.identity import IdentityFilter
 from lewm_harness.filters.kalman import KalmanFilter
 from lewm_harness.strategies.mean_reversion import MeanReversionStrategy
 from lewm_harness.strategies.momentum import MomentumStrategy
-from lewm_harness.strategies.stat_arb import StatArbStrategy
+from lewm_harness.strategies.stat_arb import SpreadReversionStrategy
 from lewm_harness.types import Bar, FilterState
 
 _FILTERS = [IdentityFilter, KalmanFilter, HMMFilter]
-_STRATEGIES = [MeanReversionStrategy, MomentumStrategy, StatArbStrategy]
+_STRATEGIES = [MeanReversionStrategy, MomentumStrategy, SpreadReversionStrategy]
 
 
 def _perturb_tail(frame: pd.DataFrame, t_cut: int) -> pd.DataFrame:

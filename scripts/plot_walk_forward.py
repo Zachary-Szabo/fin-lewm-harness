@@ -31,6 +31,8 @@ def window_deltas(frame: pd.DataFrame) -> pd.DataFrame:
     Seeds are averaged inside the window before the subtraction.
     """
 
+    if "overlay" in frame.columns:
+        frame = frame[frame["overlay"].astype(str) == "full"]
     missing = _REQUIRED - set(frame.columns)
     if missing:
         raise ValueError(f"windows.csv is missing columns: {sorted(missing)}")

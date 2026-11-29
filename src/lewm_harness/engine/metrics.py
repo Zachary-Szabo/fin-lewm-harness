@@ -29,6 +29,30 @@ class PerformanceMetrics:
     win_rate: float
 
 
+def position_flat_fraction(positions: np.ndarray) -> float:
+    """Fraction of decision bars where every leg is flat."""
+
+    values = np.asarray(positions)
+    if values.size == 0:
+        return 0.0
+    if values.ndim == 1:
+        return float(np.mean(values == 0.0))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    return float(np.mean(np.all(values == 0.0, axis=1)))
+
+
+def _turnover(positions: np.ndarray) -> float:
+    """Mean absolute position change. Two legs add ``|d pos_a| + |d pos_b|``."""
+
+    if positions.ndim == 1:
+        changes = np.abs(np.diff(positions, prepend=0.0))
+        return float(changes.mean()) if changes.size else 0.0
+    prepend = np.zeros((1, positions.shape[1]), dtype=np.float64)
+    changes = np.abs(np.diff(positions, axis=0, prepend=prepend)).sum(axis=1)
+    return float(changes.mean()) if changes.size else 0.0
+
+
 def compute_metrics(
     pnl_series: np.ndarray,
     pos_series: np.ndarray,
@@ -39,8 +63,12 @@ def compute_metrics(
 
     pnl = np.asarray(pnl_series, dtype=np.float64)
     positions = np.asarray(pos_series, dtype=np.float64)
-    if pnl.ndim != 1 or positions.ndim != 1:
-        raise ValueError("pnl_series and pos_series must be one-dimensional")
+    if pnl.ndim != 1:
+        raise ValueError("pnl_series must be one-dimensional")
+    if positions.ndim not in (1, 2):
+        raise ValueError("pos_series must be one-dimensional or one row per leg")
+    if positions.shape[0] != pnl.shape[0]:
+        raise ValueError("pos_series and pnl_series must have the same length")
     if periods_per_year <= 0.0:
         raise ValueError("periods_per_year must be positive")
     if pnl.size == 0:
@@ -57,8 +85,7 @@ def compute_metrics(
     denominator = np.where(peak > 0.0, peak, 1.0)
     max_drawdown = float(np.max((peak - equity) / denominator))
 
-    changes = np.abs(np.diff(positions, prepend=0.0))
-    turnover = float(changes.mean()) if changes.size else 0.0
+    turnover = _turnover(positions)
     active = pnl != 0.0
     if np.any(active):
         win_rate = float(np.mean(pnl[active] > 0.0))

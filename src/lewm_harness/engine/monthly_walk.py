@@ -19,20 +19,25 @@ import pandas as pd
 
 from lewm_harness.data.binance import interval_milliseconds, periods_per_year
 from lewm_harness.engine.backtester import run_backtest
-from lewm_harness.engine.metrics import compute_metrics
+from lewm_harness.engine.metrics import compute_metrics, position_flat_fraction
 from lewm_harness.filters.hmm import HMMFilter
 from lewm_harness.filters.identity import IdentityFilter
 from lewm_harness.filters.kalman import KalmanFilter
 from lewm_harness.filters.lewm import LeWMFilter
 from lewm_harness.strategies.mean_reversion import MeanReversionStrategy
 from lewm_harness.strategies.momentum import MomentumStrategy
-from lewm_harness.strategies.stat_arb import StatArbStrategy
+from lewm_harness.strategies.pairs import (
+    PairsStatArbStrategy,
+    build_pair_filter_frames,
+    rolling_bars_for,
+)
+from lewm_harness.strategies.stat_arb import SpreadReversionStrategy
 from lewm_harness.world_model.train import TrainConfig, run_training
 
 _STRATEGIES = {
     "mean_reversion": MeanReversionStrategy,
     "momentum": MomentumStrategy,
-    "stat_arb": StatArbStrategy,
+    "spread_reversion": SpreadReversionStrategy,
 }
 _FILTERS = ("identity", "kalman", "hmm", "lewm")
 _BASELINES = ("identity", "kalman", "hmm")
@@ -48,7 +53,22 @@ _WINDOW_COLUMNS = [
     "win_rate",
     "flat_fraction",
     "periods_per_year",
+    "overlay",
 ]
+
+
+@dataclass(frozen=True)
+class PairSpec:
+    """Two-leg walk-forward settings. Absent on a single-name run."""
+
+    symbol_a: str
+    symbol_b: str
+    hedge_mode: str = "train_ols"
+    filter_on: str = "spread"
+    z_enter: float = 2.0
+    z_exit: float = 0.5
+    z_window: int = 30
+    rolling_days: int = 30
 
 
 @dataclass(frozen=True)
@@ -59,7 +79,11 @@ class WalkForwardOutputs:
 
 
 def ensure_spread(frame: pd.DataFrame, window: int = 20) -> pd.DataFrame:
-    """Add a causal trailing price deviation when the frame has no pair spread."""
+    """Add a causal trailing close deviation when the frame has no spread column.
+
+    This is the single-asset input to ``spread_reversion``. It is not a
+    hedge residual and it is not a second leg.
+    """
 
     if "spread" in frame.columns:
         return frame
@@ -119,6 +143,8 @@ def run_monthly_walk_forward(
     fee_bps: float = 1.0,
     interval: str | None = None,
     reuse_checkpoints: bool = False,
+    pair: PairSpec | None = None,
+    overlay_ablation: bool = False,
 ) -> WalkForwardOutputs:
     """Train and score every rolling month window. Test months stay out of fit."""
 
@@ -126,7 +152,17 @@ def run_monthly_walk_forward(
         raise ValueError("month counts must be positive")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    working = ensure_spread(frame)
+    if pair is None:
+        working = ensure_spread(frame)
+        strategies = _single_factories()
+        rolling_bars = None
+    else:
+        missing = {"ts", "close_a", "close_b", "ret_a", "ret_b"} - set(frame.columns)
+        if missing:
+            raise ValueError(f"pair frame is missing columns: {sorted(missing)}")
+        working = frame
+        rolling_bars = rolling_bars_for(working["ts"].to_numpy(), pair.rolling_days)
+        strategies = {"pairs_stat_arb": _pairs_factory(pair, rolling_bars)}
     labels = month_labels(working)
     months = list(dict.fromkeys(labels.tolist()))
     if len(months) < train_months + test_months:
@@ -137,23 +173,36 @@ def run_monthly_walk_forward(
     windows_path = out / "windows.csv"
     if not reuse_checkpoints and windows_path.exists():
         windows_path.unlink()
-    done = _completed_pairs(windows_path) if reuse_checkpoints else set()
+    expected_rows = _expected_rows(len(strategies), overlay_ablation)
+    done = _completed_pairs(windows_path, expected_rows) if reuse_checkpoints else set()
     start = 0
     window_id = 0
     while start + train_months + test_months <= len(months):
         train_keys = set(months[start : start + train_months])
         test_keys = set(months[start + train_months : start + train_months + test_months])
-        train_df = working.loc[labels.isin(train_keys)].reset_index(drop=True)
-        test_df = working.loc[labels.isin(test_keys)].reset_index(drop=True)
+        train_raw = working.loc[labels.isin(train_keys)].reset_index(drop=True)
+        test_raw = working.loc[labels.isin(test_keys)].reset_index(drop=True)
+        if pair is None:
+            train_fit, test_score = train_raw, test_raw
+            pair_meta = _single_meta(overlay_ablation)
+        else:
+            train_fit, test_score = build_pair_filter_frames(
+                train_raw,
+                test_raw,
+                hedge_mode=pair.hedge_mode,
+                filter_on=pair.filter_on,
+                rolling_bars=rolling_bars,
+            )
+            pair_meta = _pair_meta(pair, train_raw, rolling_bars, overlay_ablation)
         for seed in seeds:
             directory = out / "checkpoints" / f"w{window_id}_s{seed}"
-            payload = _reuse_payload(config, train_df, test_df, seed, use_amp)
+            payload = _reuse_payload(config, train_raw, test_raw, seed, use_amp, pair_meta)
             matches = _config_matches(directory, payload)
             if reuse_checkpoints and (window_id, seed) in done and matches:
                 continue
             _drop_pair(windows_path, window_id, seed)
             checkpoint = _train_window(
-                train_df,
+                train_fit,
                 directory,
                 config,
                 seed,
@@ -165,21 +214,27 @@ def run_monthly_walk_forward(
             rows = _score_window(
                 window_id,
                 seed,
-                train_df,
-                test_df,
+                train_fit,
+                test_score,
                 checkpoint,
                 bar_year,
                 fee_bps,
                 device,
+                strategies,
+                overlay_ablation,
             )
             _append_windows(windows_path, rows)
         window_id += 1
         start += step_months
     windows = pd.read_csv(windows_path) if windows_path.exists() else pd.DataFrame(columns=_WINDOW_COLUMNS)
-    summary = _summarize(windows)
+    primary = _full_overlay(windows)
+    summary = _summarize(primary)
     summary_path = out / "summary.csv"
     _atomic_csv(summary, summary_path)
-    text = _format_summary(summary, _baseline_deltas(windows), bar_year, spacing_ms)
+    text = _format_summary(summary, _baseline_deltas(primary), bar_year, spacing_ms, pair)
+    ablation_text = _format_ablation(windows)
+    if ablation_text:
+        text += "\n" + ablation_text
     _atomic_text(out / "summary.txt", text)
     return WalkForwardOutputs(windows_path, summary_path, text)
 
@@ -232,6 +287,8 @@ def _score_window(
     periods: float,
     fee_bps: float,
     device,
+    strategies: dict,
+    overlay_ablation: bool,
 ) -> list[dict[str, object]]:
     filters = {
         "identity": IdentityFilter(),
@@ -242,28 +299,42 @@ def _score_window(
     for filt in filters.values():
         filt.fit(train_df)
     rows: list[dict[str, object]] = []
-    for strategy_name, strategy_cls in _STRATEGIES.items():
-        for filter_name, filt in filters.items():
-            filt.reset()
-            result = run_backtest(test_df, filt, strategy_cls(), fee_bps=fee_bps)
-            metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
-            flat = float(np.mean(result.positions == 0.0)) if result.positions.size else 0.0
-            rows.append(
-                {
-                    "window": window_id,
-                    "seed": seed,
-                    "strategy": strategy_name,
-                    "filter": filter_name,
-                    "sharpe": metrics.sharpe,
-                    "total_return": metrics.total_return,
-                    "max_drawdown": metrics.max_drawdown,
-                    "turnover": metrics.turnover,
-                    "win_rate": metrics.win_rate,
-                    "flat_fraction": flat,
-                    "periods_per_year": periods,
-                }
-            )
+    overlays = ("full", "regime", "surprise", "vol") if overlay_ablation else ("full",)
+    for strategy_name, factory in strategies.items():
+        for overlay in overlays:
+            for filter_name, filt in filters.items():
+                if overlay != "full" and filter_name != "lewm":
+                    continue
+                filt.reset()
+                strategy = factory(overlay)
+                strategy.fit(train_df)
+                result = run_backtest(test_df, filt, strategy, fee_bps=fee_bps)
+                metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
+                rows.append(
+                    {
+                        "window": window_id,
+                        "seed": seed,
+                        "strategy": strategy_name,
+                        "filter": filter_name,
+                        "sharpe": metrics.sharpe,
+                        "total_return": metrics.total_return,
+                        "max_drawdown": metrics.max_drawdown,
+                        "turnover": metrics.turnover,
+                        "win_rate": metrics.win_rate,
+                        "flat_fraction": position_flat_fraction(result.positions),
+                        "periods_per_year": periods,
+                        "overlay": overlay,
+                    }
+                )
     return rows
+
+
+def _full_overlay(windows: pd.DataFrame) -> pd.DataFrame:
+    """Keep the full overlay. Ablation rows are reported separately."""
+
+    if windows.empty or "overlay" not in windows.columns:
+        return windows
+    return windows[windows["overlay"].astype(str) == "full"].reset_index(drop=True)
 
 
 def _summarize(windows: pd.DataFrame) -> pd.DataFrame:
@@ -333,14 +404,19 @@ def _format_summary(
     deltas: pd.DataFrame,
     periods: float,
     spacing_ms: float,
+    pair: PairSpec | None = None,
 ) -> str:
     headers = ["strategy", "filter", "sharpe_mean", "sharpe_std", "sharpe_p5", "max_drawdown", "turnover"]
     lines = [
         f"periods_per_year={periods:.6f}",
         f"bar_spacing_ms={spacing_ms:.6f}",
-        "",
-        "  ".join(f"{name:>12}" for name in headers),
     ]
+    if pair is not None:
+        lines.append(
+            f"pair={pair.symbol_a}/{pair.symbol_b} hedge={pair.hedge_mode} filter_on={pair.filter_on}"
+        )
+    lines.append("")
+    lines.append("  ".join(f"{name:>12}" for name in headers))
     for _, row in summary.iterrows():
         lines.append(
             "  ".join(
@@ -376,12 +452,26 @@ def _format_summary(
     return "\n".join(lines) + "\n"
 
 
+def _format_ablation(windows: pd.DataFrame) -> str:
+    if windows.empty or "overlay" not in windows.columns:
+        return ""
+    subset = windows[(windows["filter"] == "lewm") & (windows["overlay"].astype(str) != "full")]
+    if subset.empty:
+        return ""
+    lines = ["overlay_ablation"]
+    grouped = subset.groupby(["strategy", "overlay"], sort=False)["sharpe"].mean()
+    for (strategy, overlay), value in grouped.items():
+        lines.append(f"{strategy} lewm {overlay} sharpe_mean={float(value):.4f}")
+    return "\n".join(lines) + "\n"
+
+
 def _reuse_payload(
     config: TrainConfig,
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,
     seed: int,
     use_amp: bool,
+    pair_meta: dict | None = None,
 ) -> dict:
     body = {
         "train_config": asdict(config),
@@ -393,11 +483,49 @@ def _reuse_payload(
         "seed": int(seed),
         "amp": bool(use_amp),
     }
+    body.update(pair_meta or _single_meta(False))
     body["train_config"]["seed"] = int(seed)
     body["train_config"]["amp"] = bool(use_amp)
     body["train_config"]["train_frac"] = 1.0
     body["hash"] = _hash(body)
     return body
+
+
+def _single_meta(overlay_ablation: bool) -> dict:
+    return {
+        "symbol_a": None,
+        "symbol_b": None,
+        "hedge_mode": None,
+        "filter_on": None,
+        "z_enter": None,
+        "z_exit": None,
+        "rolling_bars": None,
+        "overlay_ablation": bool(overlay_ablation),
+        "leg_a_fingerprint": None,
+        "leg_b_fingerprint": None,
+    }
+
+
+def _pair_meta(spec: PairSpec, train_df: pd.DataFrame, rolling_bars: int, overlay_ablation: bool) -> dict:
+    leg_a = _fingerprint_columns(
+        train_df, ("ts", "open_a", "high_a", "low_a", "close_a", "volume_a", "ret_a")
+    )
+    leg_b = _fingerprint_columns(
+        train_df, ("ts", "open_b", "high_b", "low_b", "close_b", "volume_b", "ret_b")
+    )
+    return {
+        "symbol_a": spec.symbol_a,
+        "symbol_b": spec.symbol_b,
+        "hedge_mode": spec.hedge_mode,
+        "filter_on": spec.filter_on,
+        "z_enter": spec.z_enter,
+        "z_exit": spec.z_exit,
+        "rolling_bars": int(rolling_bars),
+        "overlay_ablation": bool(overlay_ablation),
+        "leg_a_fingerprint": leg_a,
+        "leg_b_fingerprint": leg_b,
+        "data_fingerprint": _hash({"a": leg_a, "b": leg_b}),
+    }
 
 
 def _config_matches(directory: Path, payload: dict) -> bool:
@@ -410,8 +538,14 @@ def _config_matches(directory: Path, payload: dict) -> bool:
 
 
 def _fingerprint(frame: pd.DataFrame) -> str:
+    return _fingerprint_columns(
+        frame, ("ts", "open", "high", "low", "close", "volume", "ret", "spread")
+    )
+
+
+def _fingerprint_columns(frame: pd.DataFrame, columns: tuple[str, ...]) -> str:
     digest = hashlib.sha256()
-    for column in ("ts", "open", "high", "low", "close", "volume", "ret", "spread"):
+    for column in columns:
         if column not in frame.columns:
             continue
         values = np.ascontiguousarray(frame[column].to_numpy())
@@ -425,15 +559,63 @@ def _hash(payload: dict) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _completed_pairs(path: Path) -> set[tuple[int, int]]:
+def _expected_rows(n_strategies: int, overlay_ablation: bool) -> int:
+    rows = n_strategies * len(_FILTERS)
+    if overlay_ablation:
+        rows += n_strategies * 3
+    return rows
+
+
+def _completed_pairs(path: Path, expected: int) -> set[tuple[int, int]]:
     if not path.is_file():
         return set()
     frame = pd.read_csv(path)
     if frame.empty:
         return set()
-    expected = len(_STRATEGIES) * len(_FILTERS)
     counts = frame.groupby(["window", "seed"]).size()
     return {(int(window), int(seed)) for (window, seed), count in counts.items() if int(count) >= expected}
+
+
+def _overlay_kwargs(mode: str, regime_cutoff: float | None) -> dict:
+    if mode == "regime":
+        return {"surprise_scale": 0.0, "vol_overlay": False, "regime_cutoff": regime_cutoff}
+    if mode == "surprise":
+        return {"regime_cutoff": None, "surprise_scale": 1.0, "vol_overlay": False}
+    if mode == "vol":
+        return {"regime_cutoff": None, "surprise_scale": 0.0, "vol_overlay": True}
+    raise ValueError(f"unknown overlay {mode!r}")
+
+
+def _class_factory(cls, regime_cutoff: float | None):
+    def factory(overlay: str):
+        if overlay == "full":
+            return cls()
+        return cls(**_overlay_kwargs(overlay, regime_cutoff))
+
+    return factory
+
+
+def _single_factories() -> dict:
+    return {
+        "mean_reversion": _class_factory(MeanReversionStrategy, 0.85),
+        "momentum": _class_factory(MomentumStrategy, None),
+        "spread_reversion": _class_factory(SpreadReversionStrategy, 0.85),
+    }
+
+
+def _pairs_factory(spec: PairSpec, rolling_bars: int):
+    def factory(overlay: str) -> PairsStatArbStrategy:
+        kwargs = {} if overlay == "full" else _overlay_kwargs(overlay, 0.85)
+        return PairsStatArbStrategy(
+            window=spec.z_window,
+            z_enter=spec.z_enter,
+            z_exit=spec.z_exit,
+            hedge_mode=spec.hedge_mode,
+            rolling_bars=rolling_bars,
+            **kwargs,
+        )
+
+    return factory
 
 
 def _drop_pair(path: Path, window_id: int, seed: int) -> None:

@@ -70,7 +70,7 @@ Optional benchmark flags: `--paths`, `--steps`, `--seed`, `--fee-bps`, `--wf-ste
 
 ## Benchmark
 
-`python3 scripts/run_benchmark.py` with the defaults: 50 Monte Carlo paths of 2,000 steps (fit on the first half, score the rest), walk-forward of 4,000 steps with train 1,000 / test 500, and a 1 bp fee. Mean reversion and momentum use single-asset regime paths. Stat-arb uses cointegrated pair paths, so its edge is the synthetic spread.
+`python3 scripts/run_benchmark.py` with the defaults: 50 Monte Carlo paths of 2,000 steps (fit on the first half, score the rest), walk-forward of 4,000 steps with train 1,000 / test 500, and a 1 bp fee. Mean reversion and momentum use single-asset regime paths. `spread_reversion` fades the simulator's log spread as one scalar position. On that path `ret` is already `0.5 * (ret_a - ret_b)`, so the fee is charged once. It is not the two-leg BTC/ETH book in Phase 4.
 
 ```
       strategy    filter  mc_sharpe  mc_sharpe_std  mc_sharpe_p5  mc_worst_dd  wf_sharpe  wf_return  wf_max_dd
@@ -81,14 +81,14 @@ mean_reversion       hmm    -0.0920         0.6951       -1.3560       0.7209   
       momentum  identity     0.2275         0.5948       -0.8145       0.3773     0.1513     0.0929     0.1456
       momentum    kalman     0.2296         0.5742       -0.7560       0.5482     0.1172     0.1574     0.2710
       momentum       hmm     0.1846         0.5651       -0.6947       0.5169    -0.0457    -0.0454     0.4189
-      stat_arb  identity     1.9254         0.4904        1.0783       0.1351     2.1743     1.4951     0.0444
-      stat_arb    kalman     1.7884         0.4036        1.1548       0.1978     1.9403     2.8965     0.0583
-      stat_arb       hmm     1.7824         0.5328        1.1239       0.1758     1.8588     1.5400     0.0866
+spread_reversion  identity     1.9254         0.4904        1.0783       0.1351     2.1743     1.4951     0.0444
+spread_reversion    kalman     1.7884         0.4036        1.1548       0.1978     1.9403     2.8965     0.0583
+spread_reversion       hmm     1.7824         0.5328        1.1239       0.1758     1.8588     1.5400     0.0866
 ```
 
 ## Phase 3: Real-data walk-forward
 
-Each window trains only on its past months. A validation tail (`val_frac` 0.1 by default) is carved from the end of that train block, with an embargo of `2 * seq_len` bars so train labels and JEPA targets do not touch validation. The test months are held out of the scaler, the optimizer, the probe fit, and the epoch choice. LeWM surprise z-scores and `reference_vol_` are fit on that validation tail, not on the bars the encoder trained on. If the file has no `spread` column, the runner adds a trailing close deviation that uses only past bars, so the pairs strategy can run on a single symbol. `--data` must not contain more than one symbol folder.
+Each window trains only on its past months. A validation tail (`val_frac` 0.1 by default) is carved from the end of that train block, with an embargo of `2 * seq_len` bars so train labels and JEPA targets do not touch validation. The test months are held out of the scaler, the optimizer, the probe fit, and the epoch choice. LeWM surprise z-scores and `reference_vol_` are fit on that validation tail, not on the bars the encoder trained on. If the file has no `spread` column, the runner adds a trailing close deviation and scores `spread_reversion` on that single series. That book is not a two-leg pair. `--data` must not contain more than one symbol folder unless `--pair` is set.
 
 On a Kaggle T4, write outputs under `/kaggle/working` and turn on mixed precision (`--amp` uses fp16 on a T4 and bf16 on Ampere or newer):
 
@@ -103,6 +103,8 @@ python scripts/run_walk_forward.py --data /kaggle/working/data/BTCUSDT/5m --devi
 ## Results: Real-data walk-forward (BTCUSDT, Binance USDⓈ-M)
 
 One symbol, one seed. The tables are Kaggle runs of `scripts/run_walk_forward.py` on BTCUSDT USDⓈ-M klines. The synthetic benchmark above is a different process and is not a preview of these numbers. A 5-minute Sharpe and a 1-hour Sharpe use different `periods_per_year` values, so the two blocks are not on the same scale. Compare filters inside one block.
+
+`spread_reversion` in these tables was logged as `stat_arb`. It fades a trailing deviation of the single BTC close. It is not a BTC/ETH residual, it does not trade a second leg, and the fee is charged on that one position. On this sample it moved with mean reversion because both are single-asset fades. The two-leg book is Phase 4 and has no results here.
 
 ### Setup
 
@@ -128,9 +130,9 @@ LeWM minus each baseline. Inside a window, seeds are averaged first; this run ha
 | momentum | identity | +0.39 | 18/30 | [-0.18, 0.94] |
 | momentum | kalman | +0.02 | 18/30 | [-0.61, 0.61] |
 | momentum | hmm | +0.52 | 21/30 | [-0.09, 1.08] |
-| stat_arb | identity | +0.73 | 21/30 | [0.09, 1.35] |
-| stat_arb | kalman | +0.58 | 21/30 | [-0.04, 1.21] |
-| stat_arb | hmm | +1.63 | 24/30 | [1.00, 2.32] |
+| spread_reversion | identity | +0.73 | 21/30 | [0.09, 1.35] |
+| spread_reversion | kalman | +0.58 | 21/30 | [-0.04, 1.21] |
+| spread_reversion | hmm | +1.63 | 24/30 | [1.00, 2.32] |
 
 Absolute level, same 30 windows:
 
@@ -144,18 +146,18 @@ Absolute level, same 30 windows:
 | momentum | kalman | -0.90 | 2.88 | 0.161 | 0.097 |
 | momentum | hmm | -1.41 | 2.81 | 0.130 | 0.119 |
 | momentum | lewm | -0.88 | 3.12 | 0.104 | 0.075 |
-| stat_arb | identity | -4.41 | 2.76 | 0.142 | 0.156 |
-| stat_arb | kalman | -4.26 | 2.38 | 0.165 | 0.183 |
-| stat_arb | hmm | -5.31 | 2.46 | 0.176 | 0.196 |
-| stat_arb | lewm | -3.68 | 2.78 | 0.182 | 0.165 |
+| spread_reversion | identity | -4.41 | 2.76 | 0.142 | 0.156 |
+| spread_reversion | kalman | -4.26 | 2.38 | 0.165 | 0.183 |
+| spread_reversion | hmm | -5.31 | 2.46 | 0.176 | 0.196 |
+| spread_reversion | lewm | -3.68 | 2.78 | 0.182 | 0.165 |
 
 ### Interpretation
 
-LeWM beats the two-state HMM on mean reversion and on stat-arb: those two mean gaps have bootstrap intervals above zero (+1.36, 22/30, [0.69, 2.11] and +1.63, 24/30, [1.00, 2.32]). It also beats identity on stat-arb (+0.73, 21/30, [0.09, 1.35]). Against Kalman, and on momentum against every baseline, the intervals include zero. Mean reversion versus identity also includes zero (+0.41, 15/30, [-0.21, 1.05]). Those gaps are not distinguishable from noise on this sample.
+LeWM beats the two-state HMM on mean reversion and on spread reversion: those two mean gaps have bootstrap intervals above zero (+1.36, 22/30, [0.69, 2.11] and +1.63, 24/30, [1.00, 2.32]). It also beats identity on spread reversion (+0.73, 21/30, [0.09, 1.35]). Against Kalman, and on momentum against every baseline, the intervals include zero. Mean reversion versus identity also includes zero (+0.41, 15/30, [-0.21, 1.05]). Those gaps are not distinguishable from noise on this sample. Spread reversion here is the single-asset fade, not a pairs trade.
 
 No strategy is profitable after the 4 bp fee. Every absolute mean Sharpe is negative, including LeWM's best cell (momentum, -0.88). The filter changes average monthly Sharpe. It does not supply a positive edge. Read that as risk control, including when the overlay pauses or scales the book down, rather than as raw alpha.
 
-The edge that does show up is in that average monthly Sharpe, not in max drawdown. LeWM's worst-window drawdown is higher than identity for mean reversion (0.185 vs 0.143) and for stat-arb (0.182 vs 0.142). On momentum it is slightly lower (0.104 vs 0.115).
+The edge that does show up is in that average monthly Sharpe, not in max drawdown. LeWM's worst-window drawdown is higher than identity for mean reversion (0.185 vs 0.143) and for spread reversion (0.182 vs 0.142). On momentum it is slightly lower (0.104 vs 0.115).
 
 Caveats. One seed and one symbol. Nine comparisons (3 strategies × 3 baselines) with no multiple-testing correction, so a single interval above zero is not a family-wise result. Train windows overlap by five months, and the window deltas are serially correlated. The bootstrap resamples them as if they were independent, so the intervals are somewhat optimistic. The strategies are the three simple books in this harness. The cost model is the proportional fee only: no slippage and no funding.
 
@@ -175,3 +177,31 @@ python scripts/plot_walk_forward.py --windows /path/to/windows.csv --out docs/fi
 - Slippage and funding on top of the proportional fee.
 - Stronger strategies than the three books in this harness.
 - GPU-vectorized scoring of the causal replay.
+
+## Phase 4: BTC/ETH pairs stat-arb
+
+`PairsStatArbStrategy` is the two-leg book. `SpreadReversionStrategy` is not. The single-asset class fades `extras["spread"]` on one series: a precomputed spread column, or the trailing close deviation the single-name runner fills in. `StatArbStrategy` is a deprecated alias of that class. It warns and does not trade two legs.
+
+`--data` with more than one symbol folder still raises, unless `--pair SYMBOL_A SYMBOL_B` is set. `--pair` reads `data_root/SYMBOL/INTERVAL/*.parquet` for both names, inner-joins on `ts`, and drops any bar that one leg is missing. It does not forward-fill. Each leg's `ret` is recomputed from that leg's close after the join. The two median spacings must agree, and `--interval` must agree with them within 1%.
+
+The hedge is `log(close_a) ~ alpha + beta * log(close_b)`.
+
+- `train_ols` (the default) estimates alpha and beta on the train months only and freezes them. Test prices do not move the hedge.
+- `expanding_ols` re-estimates at time t on every bar at or before t, including the train sample.
+- `rolling_ols` uses the last 30 days of bars ending at t. Bars after t are not in the window.
+
+The spread is `log(close_a) - beta_t * log(close_b) - alpha_t`. The signal is a trailing z-score (window 30) with hysteresis: enter when `|z| >= z_enter` (default 2), exit when `|z| <= z_exit` (default 0.5), hold in between, and fade the spread. The position is 0 until that window is full. `apply_overlay` scales this book position (regime pause, surprise shrink, inverse-vol cap). The legs are then `pos_a = book` and `pos_b = -beta * book`. Mean reversion and this book still default `regime_cutoff` to 0.85. Momentum still leaves it unset. Identity and Kalman still report `regime_prob = 0`, so the pause fires only for HMM and LeWM.
+
+PnL is `pos_a_t * ret_a_{t+1} + pos_b_t * ret_b_{t+1} - fee_bps * 1e-4 * (|d pos_a| + |d pos_b|)`, with both legs starting at 0. Turnover is the mean of `|d pos_a| + |d pos_b|`. A scalar book is unchanged: one position, one return, one fee.
+
+`--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. `--filter-on a` trains them on leg A only and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
+
+`--seeds` stays a list. Use more than one seed on a real run. `--overlay-ablation` also scores LeWM with the regime pause only, the surprise shrink only, the vol cap only, and the full overlay. Those rows are not mixed into the LeWM-minus-baseline table. The summary still prints LeWM minus each baseline, with N, the sign count, the per-window deltas, and a bootstrap CI only when N is at least 8.
+
+No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour run:
+
+```text
+!git checkout main && pip install -q -e .
+!python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
+!python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --out /kaggle/working/wf_btc_eth_1h_pairs
+```
