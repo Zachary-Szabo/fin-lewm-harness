@@ -100,13 +100,34 @@ def count_entries(positions: np.ndarray, *, eps: float = 1e-12) -> int:
     return int(np.sum((previous <= eps) & (sizes > eps)))
 
 
-def active_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:
-    """Fraction of decision bars with a non-zero absolute position change."""
+def rebalance_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:
+    """Fraction of decision bars with a non-zero absolute position change.
+
+    This is a rebalance rate, not time invested. Prefer this name over
+    :func:`active_fraction`.
+    """
 
     changes = position_change_sizes(positions)
     if changes.size == 0:
         return 0.0
     return float(np.mean(changes > eps))
+
+
+def active_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:
+    """Deprecated alias of :func:`rebalance_fraction`.
+
+    Kept for one release so existing ``windows.csv`` readers keep working.
+    It is **not** the fraction of bars the book is invested; use
+    :func:`invested_fraction` for that.
+    """
+
+    return rebalance_fraction(positions, eps=eps)
+
+
+def invested_fraction(positions: np.ndarray) -> float:
+    """Fraction of decision bars with a non-flat book (``1 - flat_fraction``)."""
+
+    return 1.0 - position_flat_fraction(positions)
 
 
 def gross_exposure_mean(positions: np.ndarray) -> float:

@@ -20,12 +20,13 @@ import pandas as pd
 from lewm_harness.data.binance import interval_milliseconds, periods_per_year
 from lewm_harness.engine.backtester import run_backtest
 from lewm_harness.engine.metrics import (
-    active_fraction,
     compute_metrics,
     count_entries,
     count_trades,
     gross_exposure_mean,
+    invested_fraction,
     position_flat_fraction,
+    rebalance_fraction,
 )
 from lewm_harness.filters.hmm import HMMFilter
 from lewm_harness.filters.identity import IdentityFilter
@@ -64,6 +65,8 @@ _WINDOW_COLUMNS = [
     "n_trades",
     "n_entries",
     "active_fraction",
+    "rebalance_fraction",
+    "invested_fraction",
     "periods_per_year",
     "overlay",
     "hedge_alpha",
@@ -72,6 +75,8 @@ _WINDOW_COLUMNS = [
     "train_spread_adf",
     "train_spread_half_life",
     "gross_exposure_mean",
+    "fee_bps",
+    "overlay_sizing",
 ]
 _ABLATION_OVERLAYS = ("full", "regime", "surprise", "vol", "none")
 
@@ -164,16 +169,19 @@ def run_monthly_walk_forward(
     reuse_checkpoints: bool = False,
     pair: PairSpec | None = None,
     overlay_ablation: bool = False,
+    overlay_sizing: str = "every_bar",
 ) -> WalkForwardOutputs:
     """Train and score every rolling month window. Test months stay out of fit."""
 
     if train_months < 1 or test_months < 1 or step_months < 1:
         raise ValueError("month counts must be positive")
+    if overlay_sizing not in ("every_bar", "at_entry"):
+        raise ValueError("overlay_sizing must be 'every_bar' or 'at_entry'")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if pair is None:
         working = ensure_spread(frame)
-        strategies = _single_factories()
+        strategies = _single_factories(overlay_sizing)
         rolling_bars = None
     else:
         missing = {"ts", "close_a", "close_b", "ret_a", "ret_b"} - set(frame.columns)
@@ -181,7 +189,7 @@ def run_monthly_walk_forward(
             raise ValueError(f"pair frame is missing columns: {sorted(missing)}")
         working = frame
         rolling_bars = rolling_bars_for(working["ts"].to_numpy(), pair.rolling_days)
-        strategies = {"pairs_stat_arb": _pairs_factory(pair, rolling_bars)}
+        strategies = {"pairs_stat_arb": _pairs_factory(pair, rolling_bars, overlay_sizing)}
     labels = month_labels(working)
     months = list(dict.fromkeys(labels.tolist()))
     if len(months) < train_months + test_months:
@@ -241,6 +249,7 @@ def run_monthly_walk_forward(
                 device,
                 strategies,
                 overlay_ablation,
+                overlay_sizing,
             )
             _append_windows(windows_path, rows)
         window_id += 1
@@ -316,6 +325,7 @@ def _score_window(
     device,
     strategies: dict,
     overlay_ablation: bool,
+    overlay_sizing: str,
 ) -> list[dict[str, object]]:
     filters = {
         "identity": IdentityFilter(),
@@ -350,6 +360,8 @@ def _score_window(
                     start_beta,
                     end_beta,
                     persistence,
+                    fee_bps,
+                    overlay_sizing,
                 )
                 for filter_name in filters:
                     row = dict(template)
@@ -377,6 +389,8 @@ def _score_window(
                         start_beta,
                         end_beta,
                         persistence,
+                        fee_bps,
+                        overlay_sizing,
                     )
                 )
     return rows
@@ -395,8 +409,11 @@ def _result_row(
     start_beta: float,
     end_beta: float,
     persistence: dict[str, float],
+    fee_bps: float,
+    overlay_sizing: str,
 ) -> dict[str, object]:
     metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
+    rebalance = rebalance_fraction(result.positions)
     return {
         "window": window_id,
         "seed": seed,
@@ -410,7 +427,9 @@ def _result_row(
         "flat_fraction": position_flat_fraction(result.positions),
         "n_trades": count_trades(result.positions),
         "n_entries": count_entries(result.positions),
-        "active_fraction": active_fraction(result.positions),
+        "active_fraction": rebalance,
+        "rebalance_fraction": rebalance,
+        "invested_fraction": invested_fraction(result.positions),
         "periods_per_year": periods,
         "overlay": overlay,
         "hedge_alpha": start_alpha,
@@ -423,6 +442,8 @@ def _result_row(
             if getattr(strategy, "trades_two_legs", False)
             else float("nan")
         ),
+        "fee_bps": float(fee_bps),
+        "overlay_sizing": overlay_sizing,
     }
 
 
@@ -786,13 +807,23 @@ def _overlay_activity(windows: pd.DataFrame) -> pd.DataFrame:
     for (strategy, filt, overlay), group in windows.groupby(
         ["strategy", "filter", "overlay"], sort=False
     ):
+        rebalance = float(group["rebalance_fraction"].mean()) if "rebalance_fraction" in group else float(
+            group["active_fraction"].mean()
+        )
+        invested = (
+            float(group["invested_fraction"].mean())
+            if "invested_fraction" in group
+            else float(1.0 - group["flat_fraction"].mean())
+        )
         records.append(
             {
                 "strategy": strategy,
                 "filter": filt,
                 "overlay": overlay,
                 "turnover": float(group["turnover"].mean()),
-                "active_fraction": float(group["active_fraction"].mean()),
+                "invested_fraction": invested,
+                "rebalance_fraction": rebalance,
+                "active_fraction": rebalance,
                 "total_return": float(group["total_return"].mean()),
                 "gross_exposure_mean": float(group["gross_exposure_mean"].mean()),
                 "n_trades": float(group["n_trades"].mean()),
@@ -839,7 +870,8 @@ def _format_overlay_activity(activity: pd.DataFrame) -> str:
         "filter",
         "overlay",
         "turnover",
-        "active_fraction",
+        "invested_fraction",
+        "rebalance_fraction",
         "total_return",
         "gross_exposure_mean",
         "n_trades",
@@ -854,7 +886,8 @@ def _format_overlay_activity(activity: pd.DataFrame) -> str:
                     f"{row['filter']:>18}",
                     f"{row['overlay']:>18}",
                     f"{row['turnover']:18.4f}",
-                    f"{row['active_fraction']:18.4f}",
+                    f"{row['invested_fraction']:18.4f}",
+                    f"{row['rebalance_fraction']:18.4f}",
                     f"{row['total_return']:18.6f}",
                     f"{row['gross_exposure_mean']:18.4f}",
                     f"{row['n_trades']:18.2f}",
@@ -1001,26 +1034,29 @@ def _overlay_kwargs(mode: str, regime_cutoff: float | None) -> dict:
     raise ValueError(f"unknown overlay {mode!r}")
 
 
-def _class_factory(cls, regime_cutoff: float | None):
+def _class_factory(cls, regime_cutoff: float | None, overlay_sizing: str = "every_bar"):
     def factory(overlay: str):
-        if overlay == "full":
-            return cls()
-        return cls(**_overlay_kwargs(overlay, regime_cutoff))
+        kwargs = {"overlay_sizing": overlay_sizing}
+        if overlay != "full":
+            kwargs.update(_overlay_kwargs(overlay, regime_cutoff))
+        return cls(**kwargs)
 
     return factory
 
 
-def _single_factories() -> dict:
+def _single_factories(overlay_sizing: str = "every_bar") -> dict:
     return {
-        "mean_reversion": _class_factory(MeanReversionStrategy, 0.85),
-        "momentum": _class_factory(MomentumStrategy, None),
-        "spread_reversion": _class_factory(SpreadReversionStrategy, 0.85),
+        "mean_reversion": _class_factory(MeanReversionStrategy, 0.85, overlay_sizing),
+        "momentum": _class_factory(MomentumStrategy, None, overlay_sizing),
+        "spread_reversion": _class_factory(SpreadReversionStrategy, 0.85, overlay_sizing),
     }
 
 
-def _pairs_factory(spec: PairSpec, rolling_bars: int):
+def _pairs_factory(spec: PairSpec, rolling_bars: int, overlay_sizing: str = "every_bar"):
     def factory(overlay: str) -> PairsStatArbStrategy:
-        kwargs = {} if overlay == "full" else _overlay_kwargs(overlay, 0.85)
+        kwargs = {"overlay_sizing": overlay_sizing}
+        if overlay != "full":
+            kwargs.update(_overlay_kwargs(overlay, 0.85))
         return PairsStatArbStrategy(
             window=spec.z_window,
             z_enter=spec.z_enter,

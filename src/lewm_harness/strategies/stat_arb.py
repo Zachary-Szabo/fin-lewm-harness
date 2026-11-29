@@ -38,6 +38,7 @@ class SpreadReversionStrategy(Strategy):
         target_vol: float | None = None,
         vol_eps: float = 1e-8,
         vol_overlay: bool = True,
+        overlay_sizing: str = "every_bar",
     ) -> None:
         if window < 2:
             raise ValueError("window must be at least 2")
@@ -50,6 +51,7 @@ class SpreadReversionStrategy(Strategy):
             target_vol=target_vol,
             vol_eps=vol_eps,
             vol_overlay=vol_overlay,
+            overlay_sizing=overlay_sizing,
         )
         self.window = window
         self.z_scale = float(z_scale)

@@ -176,7 +176,14 @@ def test_pair_default_matches_ablation_full_and_paired_summary(tmp_path: Path) -
     sample = json.loads(paired.iloc[0]["per_window"])
     assert {"window", "delta"} <= set(sample[0])
     activity = pd.read_csv(tmp_path / "ablate" / "overlay_activity.csv")
-    assert {"turnover", "active_fraction", "n_trades", "n_entries"} <= set(activity.columns)
+    assert {
+        "turnover",
+        "active_fraction",
+        "invested_fraction",
+        "rebalance_fraction",
+        "n_trades",
+        "n_entries",
+    } <= set(activity.columns)
     deltas = _paired_ablation_deltas(ablated)
     assert not deltas.empty
 

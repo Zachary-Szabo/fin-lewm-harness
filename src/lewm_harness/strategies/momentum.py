@@ -37,6 +37,7 @@ class MomentumStrategy(Strategy):
         target_vol: float | None = None,
         vol_eps: float = 1e-8,
         vol_overlay: bool = True,
+        overlay_sizing: str = "every_bar",
     ) -> None:
         if fast < 1 or slow <= fast:
             raise ValueError("require 1 <= fast < slow")
@@ -48,6 +49,7 @@ class MomentumStrategy(Strategy):
             regime_cutoff=regime_cutoff,
             target_vol=target_vol,
             vol_eps=vol_eps,
+            overlay_sizing=overlay_sizing,
             vol_overlay=vol_overlay,
         )
         self.fast = fast

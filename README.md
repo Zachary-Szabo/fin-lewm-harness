@@ -196,7 +196,7 @@ PnL is `pos_a_t * ret_a_{t+1} + pos_b_t * ret_b_{t+1} - fee_bps * 1e-4 * (|d pos
 
 `--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. That frame has no OHLCV, so LeWM's high-low-range and log-volume channels are 0 and the model sees fewer inputs than in the Phase 3 BTC run. `--filter-on a` keeps leg-A OHLCV and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
 
-`--seeds` stays a list. Use more than one seed on a real run. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades` (bars where size changed, including rebalances), `n_entries` (flat-to-invested transitions; a direct sign flip with no flat bar is not an entry), `active_fraction`, and for the pairs book the start-of-test hedge, optional end-of-test beta, train-spread persistence, and mean gross exposure. Train-spread ADF needs statsmodels; without it the statistic is NaN and the AR(1) half-life is still reported. An ADF on an OLS residual should be read against Engle-Granger critical values (about -3.34 at 5% for two series with a constant), not the ordinary -2.86 unit-root cutoff. That cutoff fits `train_ols` (one residual). For `expanding_ols` / `rolling_ols` the train spread is not a single OLS residual, so the cutoff is only approximate there.
+`--seeds` stays a list. Use more than one seed on a real run. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades` (bars where size changed, including rebalances), `n_entries` (flat-to-invested transitions; a direct sign flip with no flat bar is not an entry), `rebalance_fraction` (fraction of bars with a non-zero size change), `invested_fraction` (`1 - flat_fraction`), and a deprecated `active_fraction` alias of `rebalance_fraction` for one release. `active_fraction` is **not** time in market. For the pairs book the file also stores the start-of-test hedge, optional end-of-test beta, train-spread persistence, mean gross exposure, plus `fee_bps` and `overlay_sizing` so separate runs can be concatenated. Train-spread ADF needs statsmodels; without it the statistic is NaN and the AR(1) half-life is still reported. An ADF on an OLS residual should be read against Engle-Granger critical values (about -3.34 at 5% for two series with a constant), not the ordinary -2.86 unit-root cutoff. That cutoff fits `train_ols` (one residual). For `expanding_ols` / `rolling_ols` the train spread is not a single OLS residual, so the cutoff is only approximate there.
 
 No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour run:
 
@@ -217,7 +217,19 @@ No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour r
 - `vol`: inverse-vol only
 - `none`: raw strategy position, no overlay (identical across filters; scored once per window and reused)
 
-Ablation rows are not mixed into `lewm_minus_baseline`. The full-overlay rows stay bit-identical to a run without `--overlay-ablation`. The summary adds `overlay_ablation_paired`: for each strategy and each variant `v`, LeWM_v minus each baseline_v at the same overlay; for each filter `f` and partial variant `v`, f_v minus f_full and f_v minus none; and for the whole overlay, `f_full - f_none` (positive mean means the full overlay beat the raw book). CSV `comparison` strings are always `left - right`. Signs use the same `1e-9` tie rule; the bootstrap CI appears only when N is at least 8. `overlay_activity` lists mean turnover, active fraction, total return, gross exposure, n_trades, and n_entries per strategy × filter × overlay. Those tables are also written as `overlay_ablation_paired.csv` and `overlay_activity.csv`.
+Ablation rows are not mixed into `lewm_minus_baseline`. The full-overlay rows stay bit-identical to a run without `--overlay-ablation`. The summary adds `overlay_ablation_paired`: for each strategy and each variant `v`, LeWM_v minus each baseline_v at the same overlay; for each filter `f` and partial variant `v`, f_v minus f_full and f_v minus none; and for the whole overlay, `f_full - f_none` (positive mean means the full overlay beat the raw book). CSV `comparison` strings are always `left - right`. Signs use the same `1e-9` tie rule; the bootstrap CI appears only when N is at least 8. `overlay_activity` lists mean turnover, invested fraction, rebalance fraction, total return, gross exposure, n_trades, and n_entries per strategy × filter × overlay. Those tables are also written as `overlay_ablation_paired.csv` and `overlay_activity.csv`.
+
+### What the Phase 4b Kaggle ablation actually showed
+
+A local replay of identity / Kalman / HMM on the same 1h BTC/ETH `train_ols` / `filter-on spread` / 4 bp sample reproduces the Kaggle `overlay_activity` numbers and clears up the reading:
+
+1. The overlay never opens a position. `apply_overlay` multiplies the raw book by surprise and vol multipliers that are both `<= 1`, then clips. If raw is 0, the output is 0. Bars with raw == 0 and full != 0: zero. Invested fraction is the same for `none` and for every identity/kalman surprise/vol/full variant.
+2. `active_fraction` / `rebalance_fraction` is a rebalance rate, not time invested. The raw ±1 book changes only at entries and exits. The every-bar overlay recomputes surprise and vol on every invested bar, so it resizes constantly while invested. `n_entries` stays the same because the overlay does not create entries.
+3. The full overlay's roughly −2.7 to −4.2 Sharpe gap vs `none` at 4 bp is the fee on that per-bar resizing (identity full − none ≈ −4.10 with a tight CI at 4 bp; the same gap is about −0.15 and covers zero at 0 bp). Turnover roughly doubles.
+4. At 0 bp every variant is still negative on 2022-07..2024-12. The BTC/ETH 1h book has no gross edge on this sample, so fees are not the only problem.
+5. Kalman's vol channel is a no-op by construction: `pred_vol` comes from the Riccati recursion and converges to a constant, so `min(1, target/pred_vol) = 1` on almost every bar. That makes kalman vol ≈ none and kalman surprise == kalman full.
+
+`--fee-bps 0` zeroes every cost term in the backtester (including beta-drift rebalancing). There is no slippage or funding model. A zero-cost run means no commission, no spread, no slippage, and no funding — use it to measure gross signal, not achievable P&L.
 
 Checkpoints live under `<out>/checkpoints`, so a new `--out` has nothing to reuse until you copy them. Reuse a finished Phase 4 run:
 
@@ -229,4 +241,41 @@ Checkpoints live under `<out>/checkpoints`, so a new `--out` has nothing to reus
 !python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --overlay-ablation --reuse-checkpoints --out /kaggle/working/wf_btc_eth_1h_pairs_ablation
 ```
 
-If the Phase 4 output only exists in a saved notebook version, attach it as input and copy from `/kaggle/input/<slug>/wf_btc_eth_1h_pairs/checkpoints` instead. The flags must match the Phase 4 run exactly (epochs, patience, seeds, months, hedge, filter-on, amp) or the hash will not match and it will retrain. `fee-bps` does not affect the hash.
+If the Phase 4 output only exists in a saved notebook version, attach it as input and copy from `/kaggle/input/<slug>/wf_btc_eth_1h_pairs/checkpoints` instead. The flags must match the Phase 4 run exactly (epochs, patience, seeds, months, hedge, filter-on, amp) or the hash will not match and it will retrain. `fee-bps` and `--overlay-sizing` do not affect the hash.
+
+## Phase 4c: overlay sizing
+
+`--overlay-sizing {every_bar,at_entry}` (default `every_bar`) controls when the surprise × vol multiplier is refreshed. Default runs stay bit-identical to main.
+
+- `every_bar`: recompute the multipliers on every bar (Phase 4b behavior). Resizes the book while invested and pays fees on that churn.
+- `at_entry`: freeze the multiplier when the book leaves flat (or flips sign, or returns from a regime pause). For the pairs ±1 book this freezes size between entry and exit. For continuous books it freezes the multiplier, not the raw signal. The overlay still never opens a flat book.
+
+Local prototype (identity / Kalman / HMM, seed 0, local check, no LeWM; LeWM pending the Kaggle rerun): sizing the overlay at entry removes the churn and flips the ranking at 4 bp — identity `full_held − none` about +0.40 at 4 bp and +0.50 at 0 bp; identity `surprise_held − none` about +0.52 at 4 bp; held − every_bar is about +4.51 / +2.88 / +2.76 for identity / Kalman / HMM at 4 bp. HMM `full_held − none` stays negative because the regime pause still churns.
+
+### Conclusion (one sample, one pair)
+
+"The overlay hurts" is true at 4 bp mainly because of rebalancing costs. At 0 bp the overlay is roughly neutral. The book itself has no gross edge on this sample, so no filter result here is evidence of alpha. One pair, one window scheme, many comparisons: treat the numbers as diagnostic, not a claim.
+
+### Kaggle placeholder (fee × sizing)
+
+| run | fee_bps | overlay_sizing | notes |
+| --- | ---: | --- | --- |
+| `wf_btc_eth_1h_pairs_ablation` | 4 | every_bar | already finished; do not rerun |
+| `wf_pairs_4c_fee0_everybar` | 0 | every_bar | TODO after Kaggle |
+| `wf_pairs_4c_fee0_atentry` | 0 | at_entry | TODO after Kaggle |
+| `wf_pairs_4c_fee4_atentry` | 4 | at_entry | TODO after Kaggle |
+
+Scoring-only cells. Copy checkpoints from the Phase 4b ablation out dir. Every flag except `--fee-bps` and `--overlay-sizing` must match the Phase 4 run, or the hash will not match and it will retrain (hours instead of minutes).
+
+```text
+%cd /kaggle/working/fin-lewm-harness
+!git fetch origin && git checkout main && git pull && pip install -q -e .
+!test -d data/binance/BTCUSDT/1h && test -d data/binance/ETHUSDT/1h || python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
+!for d in fee0_everybar fee0_atentry fee4_atentry; do mkdir -p /kaggle/working/wf_pairs_4c_$d && cp -rn /kaggle/working/wf_btc_eth_1h_pairs_ablation/checkpoints /kaggle/working/wf_pairs_4c_$d/; done
+!python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --overlay-ablation --reuse-checkpoints --fee-bps 0 --overlay-sizing every_bar --out /kaggle/working/wf_pairs_4c_fee0_everybar
+!python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --overlay-ablation --reuse-checkpoints --fee-bps 0 --overlay-sizing at_entry --out /kaggle/working/wf_pairs_4c_fee0_atentry
+!python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --overlay-ablation --reuse-checkpoints --fee-bps 4 --overlay-sizing at_entry --out /kaggle/working/wf_pairs_4c_fee4_atentry
+!for d in fee0_everybar fee0_atentry fee4_atentry; do echo "== $d"; cat /kaggle/working/wf_pairs_4c_$d/summary.txt; done
+```
+
+When the runs finish, click Save Version (Quick Save keeps `/kaggle/working` outputs) so the four output directories survive the session. Then download `summary.txt` and `windows.csv` from each.
