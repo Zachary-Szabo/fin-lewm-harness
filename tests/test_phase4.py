@@ -61,6 +61,10 @@ def test_overlay_ablation_preserves_the_pause_contract() -> None:
     assert vol.regime_cutoff is None
     assert vol.surprise_scale == 0.0
     assert vol.vol_overlay is True
+    none = factory("none")
+    assert none.regime_cutoff is None
+    assert none.surprise_scale == 0.0
+    assert none.vol_overlay is False
 
 
 def test_hysteresis_fades_and_holds() -> None:

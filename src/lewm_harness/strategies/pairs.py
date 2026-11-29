@@ -121,7 +121,12 @@ def train_spread_persistence(spreads: np.ndarray) -> dict[str, float]:
         try:
             from statsmodels.tsa.stattools import adfuller
 
-            adf_stat = float(adfuller(values, maxlag=1, regression="c", autolag=None)[0])
+            try:
+                adf_stat = float(
+                    adfuller(values, maxlag=1, regression="c", autolag=None, result_object=False)[0]
+                )
+            except TypeError:
+                adf_stat = float(adfuller(values, maxlag=1, regression="c", autolag=None)[0])
         except Exception:
             adf_stat = float("nan")
         centered = values - float(values.mean())

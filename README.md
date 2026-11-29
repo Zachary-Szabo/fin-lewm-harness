@@ -196,7 +196,7 @@ PnL is `pos_a_t * ret_a_{t+1} + pos_b_t * ret_b_{t+1} - fee_bps * 1e-4 * (|d pos
 
 `--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. That frame has no OHLCV, so LeWM's high-low-range and log-volume channels are 0 and the model sees fewer inputs than in the Phase 3 BTC run. `--filter-on a` keeps leg-A OHLCV and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
 
-`--seeds` stays a list. Use more than one seed on a real run. `--overlay-ablation` also scores LeWM with the regime pause only, the surprise shrink only, the vol cap only, and the full overlay. Those rows are not mixed into the LeWM-minus-baseline table. For momentum, which has no regime cutoff, the "regime" ablation is a no-op and is labeled `regime(none)`. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades`, `active_fraction`, and for the pairs book the start-of-test hedge, optional end-of-test beta, train-spread persistence, and mean gross exposure.
+`--seeds` stays a list. Use more than one seed on a real run. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades` (bars where size changed, including rebalances), `n_entries` (flat-to-invested transitions), `active_fraction`, and for the pairs book the start-of-test hedge, optional end-of-test beta, train-spread persistence, and mean gross exposure. Train-spread ADF needs statsmodels; without it the statistic is NaN and the AR(1) half-life is still reported. An ADF on an OLS residual should be read against Engle-Granger critical values (about -3.34 at 5% for two series), not the ordinary -2.86 unit-root cutoff.
 
 No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour run:
 
@@ -205,4 +205,24 @@ No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour r
 !git fetch origin && git checkout main && git pull && pip install -q -e .
 !python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
 !python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --out /kaggle/working/wf_btc_eth_1h_pairs
+```
+
+## Phase 4b: overlay ablation across filters
+
+`--overlay-ablation` scores every filter (identity, Kalman, HMM, LeWM) under five overlays:
+
+- `full`: regime pause + surprise shrink + inverse-vol (the default)
+- `regime`: pause only. Momentum has no cutoff, so its row is labeled `regime(none)`. Identity and Kalman always report `regime_prob=0`, so their pause never fires and the row is labeled `regime(no-op)`
+- `surprise`: surprise shrink only
+- `vol`: inverse-vol only
+- `none`: raw strategy position, no overlay (identical across filters; scored once per window and reused)
+
+Ablation rows are not mixed into `lewm_minus_baseline`. The full-overlay rows stay bit-identical to a run without `--overlay-ablation`. The summary adds `overlay_ablation_paired`: for each strategy and each variant `v`, LeWM_v minus each baseline_v at the same overlay, and for each filter `f`, f_v minus f_full and f_v minus none. Signs use the same `1e-9` tie rule; the bootstrap CI appears only when N is at least 8. `overlay_activity` lists mean turnover, active fraction, total return, gross exposure, n_trades, and n_entries per strategy × filter × overlay. Those tables are also written as `overlay_ablation_paired.csv` and `overlay_activity.csv`.
+
+Reuse a finished Phase 4 checkpoint directory:
+
+```text
+%cd /kaggle/working/fin-lewm-harness
+!git fetch origin && git checkout main && git pull && pip install -q -e .
+!python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --overlay-ablation --reuse-checkpoints --out /kaggle/working/wf_btc_eth_1h_pairs_ablation
 ```
