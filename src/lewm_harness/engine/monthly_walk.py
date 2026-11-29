@@ -621,14 +621,19 @@ def _paired_ablation_deltas(
     seed: int = 0,
     tie_tol: float = _TIE_TOL,
 ) -> pd.DataFrame:
-    """Same-overlay LeWM gaps, and each filter's variant versus full and none."""
+    """Same-overlay LeWM gaps, and each filter's variant versus full and none.
+
+    CSV ``comparison`` strings are ``left - right`` Sharpe (and return) deltas.
+    For the whole-overlay contrast the row is ``f_full - f_none`` so a positive
+    mean means the full overlay beat the raw book. Partial variants keep
+    ``f_v - f_full`` and ``f_v - f_none``.
+    """
 
     if windows.empty or "overlay" not in windows.columns:
         return pd.DataFrame()
     frame = windows.copy()
     frame["overlay_key"] = frame["overlay"].map(_canonical_overlay)
     rows: list[dict[str, object]] = []
-    rng = np.random.default_rng(seed)
     for strategy, group in frame.groupby("strategy", sort=False):
         keys = [key for key in _ABLATION_OVERLAYS if key in set(group["overlay_key"])]
         for key in keys:
@@ -649,7 +654,7 @@ def _paired_ablation_deltas(
                             right=sharpe[baseline],
                             left_ret=returns.get("lewm"),
                             right_ret=returns.get(baseline),
-                            rng=rng,
+                            seed=seed,
                             n_boot=n_boot,
                             tie_tol=tie_tol,
                             overlay=key,
@@ -672,6 +677,23 @@ def _paired_ablation_deltas(
             for filt in _FILTERS:
                 if filt not in sharpe.columns:
                     continue
+                if key == "none":
+                    if filt in full_sharpe.columns and filt in none_sharpe.columns:
+                        rows.append(
+                            _delta_record(
+                                strategy=str(strategy),
+                                comparison=f"{filt}_full - {filt}_none",
+                                left=full_sharpe[filt],
+                                right=none_sharpe[filt],
+                                left_ret=full_ret.get(filt),
+                                right_ret=none_ret.get(filt),
+                                seed=seed,
+                                n_boot=n_boot,
+                                tie_tol=tie_tol,
+                                overlay=key,
+                            )
+                        )
+                    continue
                 if filt in full_sharpe.columns:
                     rows.append(
                         _delta_record(
@@ -681,13 +703,13 @@ def _paired_ablation_deltas(
                             right=full_sharpe[filt],
                             left_ret=returns.get(filt),
                             right_ret=full_ret.get(filt),
-                            rng=rng,
+                            seed=seed,
                             n_boot=n_boot,
                             tie_tol=tie_tol,
                             overlay=key,
                         )
                     )
-                if key != "none" and filt in none_sharpe.columns:
+                if filt in none_sharpe.columns:
                     rows.append(
                         _delta_record(
                             strategy=str(strategy),
@@ -696,13 +718,18 @@ def _paired_ablation_deltas(
                             right=none_sharpe[filt],
                             left_ret=returns.get(filt),
                             right_ret=none_ret.get(filt),
-                            rng=rng,
+                            seed=seed,
                             n_boot=n_boot,
                             tie_tol=tie_tol,
                             overlay=key,
                         )
                     )
     return pd.DataFrame(rows)
+
+
+def _comparison_rng(seed: int, strategy: str, comparison: str) -> np.random.Generator:
+    digest = hashlib.sha256(f"{seed}:{strategy}:{comparison}".encode()).digest()
+    return np.random.default_rng(int.from_bytes(digest[:8], "little"))
 
 
 def _delta_record(
@@ -713,13 +740,14 @@ def _delta_record(
     right: pd.Series,
     left_ret,
     right_ret,
-    rng: np.random.Generator,
+    seed: int,
     n_boot: int,
     tie_tol: float,
     overlay: str,
 ) -> dict[str, object]:
     aligned = pd.concat([left.rename("left"), right.rename("right")], axis=1).dropna()
     delta = (aligned["left"] - aligned["right"]).to_numpy(dtype=np.float64)
+    window_ids = [int(index) for index in aligned.index.to_numpy()]
     n_windows = int(len(aligned))
     n_positive, n_negative, n_zero = _sign_counts(delta, tie_tol=tie_tol)
     return_delta = float("nan")
@@ -737,11 +765,14 @@ def _delta_record(
         "n_positive": n_positive,
         "n_negative": n_negative,
         "n_zero": n_zero,
-        "per_window": json.dumps([float(value) for value in delta]),
+        "per_window": json.dumps(
+            [{"window": window, "delta": float(value)} for window, value in zip(window_ids, delta)]
+        ),
         "ci_low": float("nan"),
         "ci_high": float("nan"),
     }
     if n_windows >= 8 and delta.size:
+        rng = _comparison_rng(seed, strategy, comparison)
         draws = rng.choice(delta, size=(n_boot, delta.size), replace=True).mean(axis=1)
         record["ci_low"] = float(np.quantile(draws, 0.025))
         record["ci_high"] = float(np.quantile(draws, 0.975))
@@ -775,9 +806,16 @@ def _format_paired_ablation(paired: pd.DataFrame) -> str:
     if paired.empty:
         return ""
     lines = ["overlay_ablation_paired"]
-    for _, row in paired.iterrows():
-        values = json.loads(row["per_window"])
-        rendered = ", ".join(f"w{index}={value:.4f}" for index, value in enumerate(values))
+    none_cross = paired["comparison"].astype(str).str.fullmatch(r"lewm_none - .+_none")
+    printed = paired.loc[~none_cross] if none_cross.any() else paired
+    if none_cross.any():
+        lines.append(
+            "lewm_none - <baseline>_none: identical by construction "
+            "(raw book scored once and reused across filters; see CSV)"
+        )
+    for _, row in printed.iterrows():
+        entries = json.loads(row["per_window"])
+        rendered = ", ".join(f"w{int(item['window'])}={float(item['delta']):.4f}" for item in entries)
         lines.append(
             f"{row['strategy']}: {row['comparison']} N={int(row['n_windows'])} "
             f"mean={row['delta_mean']:.4f} "
@@ -896,7 +934,21 @@ def _config_matches(directory: Path, payload: dict) -> bool:
     if not path.is_file() or not best.is_file():
         return False
     saved = json.loads(path.read_text())
-    return saved.get("hash") == payload["hash"]
+    saved_hash = saved.get("hash")
+    if saved_hash == payload["hash"]:
+        return True
+    # Phase 4 (main 633b8f5) hashed overlay_ablation into the body even though
+    # that flag never affected training. Accept those legacy hashes so a finished
+    # Phase 4 checkpoint directory can be re-scored under --overlay-ablation
+    # without retraining. Train config, seed, amp, window timestamps, fingerprints,
+    # and pair knobs still have to match via the rebuilt body.
+    body = {key: value for key, value in payload.items() if key != "hash"}
+    for flag in (False, True):
+        legacy = dict(body)
+        legacy["overlay_ablation"] = bool(flag)
+        if saved_hash == _hash(legacy):
+            return True
+    return False
 
 
 def _fingerprint(frame: pd.DataFrame) -> str:

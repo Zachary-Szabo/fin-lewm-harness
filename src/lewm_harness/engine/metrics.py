@@ -88,7 +88,9 @@ def count_entries(positions: np.ndarray, *, eps: float = 1e-12) -> int:
     """Count flat-to-invested transitions of the book.
 
     A bar is an entry when the previous absolute size is at most ``eps`` and
-    the current size exceeds ``eps``. The book starts flat.
+    the current size exceeds ``eps``. The book starts flat. A direct sign
+    flip (for example ``+1`` to ``-1`` with no flat bar between) is not an
+    entry. Magnitudes at or below ``eps`` count as flat.
     """
 
     sizes = book_magnitudes(positions)
