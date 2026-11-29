@@ -19,7 +19,13 @@ import pandas as pd
 
 from lewm_harness.data.binance import interval_milliseconds, periods_per_year
 from lewm_harness.engine.backtester import run_backtest
-from lewm_harness.engine.metrics import compute_metrics, position_flat_fraction
+from lewm_harness.engine.metrics import (
+    active_fraction,
+    compute_metrics,
+    count_trades,
+    gross_exposure_mean,
+    position_flat_fraction,
+)
 from lewm_harness.filters.hmm import HMMFilter
 from lewm_harness.filters.identity import IdentityFilter
 from lewm_harness.filters.kalman import KalmanFilter
@@ -30,6 +36,7 @@ from lewm_harness.strategies.pairs import (
     PairsStatArbStrategy,
     build_pair_filter_frames,
     rolling_bars_for,
+    train_spread_persistence,
 )
 from lewm_harness.strategies.stat_arb import SpreadReversionStrategy
 from lewm_harness.world_model.train import TrainConfig, run_training
@@ -41,6 +48,7 @@ _STRATEGIES = {
 }
 _FILTERS = ("identity", "kalman", "hmm", "lewm")
 _BASELINES = ("identity", "kalman", "hmm")
+_TIE_TOL = 1e-9
 _WINDOW_COLUMNS = [
     "window",
     "seed",
@@ -52,8 +60,16 @@ _WINDOW_COLUMNS = [
     "turnover",
     "win_rate",
     "flat_fraction",
+    "n_trades",
+    "active_fraction",
     "periods_per_year",
     "overlay",
+    "hedge_alpha",
+    "hedge_beta",
+    "beta_end",
+    "train_spread_adf",
+    "train_spread_half_life",
+    "gross_exposure_mean",
 ]
 
 
@@ -308,8 +324,11 @@ def _score_window(
                 filt.reset()
                 strategy = factory(overlay)
                 strategy.fit(train_df)
+                start_alpha, start_beta, persistence = _pair_start_state(strategy)
                 result = run_backtest(test_df, filt, strategy, fee_bps=fee_bps)
                 metrics = compute_metrics(result.pnl, result.positions, periods_per_year=periods)
+                end_beta = _pair_end_beta(strategy)
+                trades = count_trades(result.positions)
                 rows.append(
                     {
                         "window": window_id,
@@ -322,11 +341,43 @@ def _score_window(
                         "turnover": metrics.turnover,
                         "win_rate": metrics.win_rate,
                         "flat_fraction": position_flat_fraction(result.positions),
+                        "n_trades": trades,
+                        "active_fraction": active_fraction(result.positions),
                         "periods_per_year": periods,
                         "overlay": overlay,
+                        "hedge_alpha": start_alpha,
+                        "hedge_beta": start_beta,
+                        "beta_end": end_beta,
+                        "train_spread_adf": persistence["adf_stat"],
+                        "train_spread_half_life": persistence["half_life"],
+                        "gross_exposure_mean": (
+                            gross_exposure_mean(result.positions)
+                            if getattr(strategy, "trades_two_legs", False)
+                            else float("nan")
+                        ),
                     }
                 )
     return rows
+
+
+def _pair_start_state(strategy) -> tuple[float, float, dict[str, float]]:
+    """Hedge and train-spread diagnostics after ``fit``, before the test replay."""
+
+    empty = {"adf_stat": float("nan"), "ar1_phi": float("nan"), "half_life": float("nan")}
+    if not isinstance(strategy, PairsStatArbStrategy):
+        return float("nan"), float("nan"), empty
+    persistence = train_spread_persistence(np.asarray(strategy._train_spreads, dtype=np.float64))
+    return float(strategy.alpha_), float(strategy.beta_), persistence
+
+
+def _pair_end_beta(strategy) -> float:
+    """Beta after the test replay. ``train_ols`` is frozen, so leave it NaN."""
+
+    if not isinstance(strategy, PairsStatArbStrategy):
+        return float("nan")
+    if strategy.hedge_mode == "train_ols":
+        return float("nan")
+    return float(strategy.beta_)
 
 
 def _full_overlay(windows: pd.DataFrame) -> pd.DataFrame:
@@ -359,11 +410,30 @@ def _summarize(windows: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def _baseline_deltas(windows: pd.DataFrame, n_boot: int = 2000, seed: int = 0) -> pd.DataFrame:
+def _sign_counts(delta: np.ndarray, tie_tol: float = _TIE_TOL) -> tuple[int, int, int]:
+    """Count positive, negative, and near-zero Sharpe gaps.
+
+    Floating-point noise around zero (for example ``1e-15``) is a tie, not a win.
+    """
+
+    values = np.asarray(delta, dtype=np.float64)
+    n_zero = int(np.sum(np.abs(values) <= tie_tol))
+    n_positive = int(np.sum(values > tie_tol))
+    n_negative = int(np.sum(values < -tie_tol))
+    return n_positive, n_negative, n_zero
+
+
+def _baseline_deltas(
+    windows: pd.DataFrame,
+    n_boot: int = 2000,
+    seed: int = 0,
+    tie_tol: float = _TIE_TOL,
+) -> pd.DataFrame:
     """LeWM minus each baseline, with per-window deltas and a sign count.
 
     Seeds are averaged inside each window. The bootstrap 95% CI is omitted
-    when fewer than 8 windows are available.
+    when fewer than 8 windows are available. Sign counts treat absolute
+    Sharpe gaps at or below ``tie_tol`` as ties.
     """
 
     if windows.empty or "lewm" not in set(windows["filter"]):
@@ -372,6 +442,7 @@ def _baseline_deltas(windows: pd.DataFrame, n_boot: int = 2000, seed: int = 0) -
     rng = np.random.default_rng(seed)
     for strategy, group in windows.groupby("strategy", sort=False):
         per_window = group.groupby(["window", "filter"], sort=False)["sharpe"].mean().unstack("filter")
+        returns = group.groupby(["window", "filter"], sort=False)["total_return"].mean().unstack("filter")
         if "lewm" not in per_window.columns:
             continue
         n_windows = int(len(per_window))
@@ -379,14 +450,19 @@ def _baseline_deltas(windows: pd.DataFrame, n_boot: int = 2000, seed: int = 0) -
             if baseline not in per_window.columns:
                 continue
             delta = (per_window["lewm"] - per_window[baseline]).to_numpy(dtype=np.float64)
+            n_positive, n_negative, n_zero = _sign_counts(delta, tie_tol=tie_tol)
+            return_delta = float("nan")
+            if baseline in returns.columns and "lewm" in returns.columns:
+                return_delta = float((returns["lewm"] - returns[baseline]).mean())
             record = {
                 "strategy": strategy,
                 "baseline": baseline,
                 "n_windows": n_windows,
                 "delta_mean": float(delta.mean()) if delta.size else float("nan"),
-                "n_positive": int(np.sum(delta > 0.0)),
-                "n_negative": int(np.sum(delta < 0.0)),
-                "n_zero": int(np.sum(delta == 0.0)),
+                "return_delta_mean": return_delta,
+                "n_positive": n_positive,
+                "n_negative": n_negative,
+                "n_zero": n_zero,
                 "per_window": json.dumps([float(value) for value in delta]),
                 "ci_low": float("nan"),
                 "ci_high": float("nan"),
@@ -442,7 +518,9 @@ def _format_summary(
             lines.append(
                 f"{row['strategy']}: lewm - {row['baseline']} N={int(row['n_windows'])} "
                 f"mean={row['delta_mean']:.4f} "
-                f"signs +{int(row['n_positive'])}/-{int(row['n_negative'])}/0={int(row['n_zero'])}"
+                f"return_mean={float(row['return_delta_mean']):.6f} "
+                f"signs +{int(row['n_positive'])}/-{int(row['n_negative'])}/0={int(row['n_zero'])} "
+                f"(ties within {_TIE_TOL:g} counted as 0)"
             )
             lines.append(f"  per-window deltas: {rendered}")
             if int(row["n_windows"]) >= 8 and np.isfinite(row["ci_low"]):
@@ -461,8 +539,17 @@ def _format_ablation(windows: pd.DataFrame) -> str:
     lines = ["overlay_ablation"]
     grouped = subset.groupby(["strategy", "overlay"], sort=False)["sharpe"].mean()
     for (strategy, overlay), value in grouped.items():
-        lines.append(f"{strategy} lewm {overlay} sharpe_mean={float(value):.4f}")
+        label = _ablation_label(str(strategy), str(overlay))
+        lines.append(f"{strategy} lewm {label} sharpe_mean={float(value):.4f}")
     return "\n".join(lines) + "\n"
+
+
+def _ablation_label(strategy: str, overlay: str) -> str:
+    """Momentum has no regime cutoff, so the regime ablation is a no-op overlay."""
+
+    if overlay == "regime" and strategy == "momentum":
+        return "regime(none)"
+    return overlay
 
 
 def _reuse_payload(

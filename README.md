@@ -1,6 +1,6 @@
 # fin-lewm-harness
 
-Phase 1 of `lewm-market-filter`: a leak-free backtest that will benchmark a JEPA-style market world model (LeWM) against a Kalman local-level filter and a two-state Gaussian HMM. The world model is a stub. Identity, Kalman, and HMM run today, on the same causal contract the checkpoint will have to honor.
+A leak-free backtest that benchmarks a JEPA-style market world model (LeWM) against a Kalman local-level filter and a two-state Gaussian HMM. Identity, Kalman, HMM, and LeWM all run on the same causal contract.
 
 ## Causal contract
 
@@ -21,13 +21,13 @@ Each filter keeps its own raw surprise, then `fit` replays the training frame an
 | Identity | absolute return divided by trailing return std | trailing return std |
 | Kalman | absolute innovation of the log-price local level | innovation std `sqrt(S_t)` |
 | HMM | negative log likelihood of the current return | filtered mixture std |
-| LeWM (later) | one-step model surprise | model volatility |
+| LeWM | one-step latent prediction error | Gate 1 vol head |
 
 `FilterState.surprise` is the z-score of that raw score. A value of `1` means one training standard deviation above the training mean, for every filter. The replay that estimates those moments uses only `train_df`, then `reset` starts the test from a flat online state.
 
 `apply_overlay` then does three things, in order:
 
-1. If `regime_cutoff` is set and `regime_prob` exceeds it, the position is `0`. Mean reversion and the pairs fade default to `0.85`, because a high-vol trend is where those books get run over. Momentum defaults to no cutoff, because that is when it is supposed to stay on.
+1. If `regime_cutoff` is set and `regime_prob` exceeds it, the position is `0`. Mean reversion, `spread_reversion`, and `pairs_stat_arb` default to `0.85`, because a high-vol trend is where those books get run over. Momentum defaults to no cutoff, because that is when it is supposed to stay on.
 2. Otherwise the raw signal is multiplied by `1 / (1 + surprise_scale * max(0, surprise - threshold))`.
 3. If a volatility target is active, the result is multiplied by `min(1, target_vol / max(pred_vol, eps))`. Set `target_vol` on the strategy to force one number. Leave it unset and the backtester uses that filter's median training `pred_vol`, so Identity, Kalman, HMM, and later LeWM share the sizing rule without sharing units.
 
@@ -153,11 +153,11 @@ Absolute level, same 30 windows:
 
 ### Interpretation
 
-LeWM beats the two-state HMM on mean reversion and on spread reversion: those two mean gaps have bootstrap intervals above zero (+1.36, 22/30, [0.69, 2.11] and +1.63, 24/30, [1.00, 2.32]). It also beats identity on spread reversion (+0.73, 21/30, [0.09, 1.35]). Against Kalman, and on momentum against every baseline, the intervals include zero. Mean reversion versus identity also includes zero (+0.41, 15/30, [-0.21, 1.05]). Those gaps are not distinguishable from noise on this sample. Spread reversion here is the single-asset fade, not a pairs trade.
+LeWM's mean monthly Sharpe is higher than the two-state HMM's on mean reversion and spread reversion (CIs above zero). The HMM is the weakest filter in every strategy and has the highest turnover, so part of this gap is HMM's overlay costing fees, not LeWM adding signal. Against identity (no model), only spread reversion's CI excludes zero, barely ([0.09, 1.35]), and it would not survive a Bonferroni correction over nine comparisons. Against Kalman, and on momentum against every baseline, the intervals include zero. Mean reversion versus identity also includes zero (+0.41, 15/30, [-0.21, 1.05]). Spread reversion here is the single-asset fade, not a pairs trade.
 
-No strategy is profitable after the 4 bp fee. Every absolute mean Sharpe is negative, including LeWM's best cell (momentum, -0.88). The filter changes average monthly Sharpe. It does not supply a positive edge. Read that as risk control, including when the overlay pauses or scales the book down, rather than as raw alpha.
+No strategy is profitable after the 4 bp fee. Every absolute mean Sharpe is negative, including LeWM's best cell (momentum, -0.88). The filter changes average monthly Sharpe. It does not supply a positive edge. Read it as LeWM losing less to a strategy that has no gross edge, not as risk control: LeWM's worst-window drawdown is higher than identity's on two of three books.
 
-The edge that does show up is in that average monthly Sharpe, not in max drawdown. LeWM's worst-window drawdown is higher than identity for mean reversion (0.185 vs 0.143) and for spread reversion (0.182 vs 0.142). On momentum it is slightly lower (0.104 vs 0.115).
+The difference that does show up is in that average monthly Sharpe, not in max drawdown. LeWM's worst-window drawdown is higher than identity for mean reversion (0.185 vs 0.143) and for spread reversion (0.182 vs 0.142). On momentum it is slightly lower (0.104 vs 0.115).
 
 Caveats. One seed and one symbol. Nine comparisons (3 strategies × 3 baselines) with no multiple-testing correction, so a single interval above zero is not a family-wise result. Train windows overlap by five months, and the window deltas are serially correlated. The bootstrap resamples them as if they were independent, so the intervals are somewhat optimistic. The strategies are the three simple books in this harness. The cost model is the proportional fee only: no slippage and no funding.
 
@@ -190,18 +190,19 @@ The hedge is `log(close_a) ~ alpha + beta * log(close_b)`.
 - `expanding_ols` re-estimates at time t on every bar at or before t, including the train sample.
 - `rolling_ols` uses the last 30 days of bars ending at t. Bars after t are not in the window.
 
-The spread is `log(close_a) - beta_t * log(close_b) - alpha_t`. The signal is a trailing z-score (window 30) with hysteresis: enter when `|z| >= z_enter` (default 2), exit when `|z| <= z_exit` (default 0.5), hold in between, and fade the spread. The position is 0 until that window is full. `apply_overlay` scales this book position (regime pause, surprise shrink, inverse-vol cap). The legs are then `pos_a = book` and `pos_b = -beta * book`. Mean reversion and this book still default `regime_cutoff` to 0.85. Momentum still leaves it unset. Identity and Kalman still report `regime_prob = 0`, so the pause fires only for HMM and LeWM.
+The spread is `log(close_a) - beta_t * log(close_b) - alpha_t`. The signal is a trailing z-score (window 30) with hysteresis: enter when `|z| >= z_enter` (default 2), exit when `|z| <= z_exit` (default 0.5), hold in between, and fade the spread. In the monthly walk-forward, `reset()` warm-starts that z-window with the last `window` train spreads (causal, because the train months precede the test month), so the book can trade on the first test bar. A cold start with a short history still stays flat until the window is full. `apply_overlay` scales this book position (regime pause, surprise shrink, inverse-vol cap). The legs are then `pos_a = book` and `pos_b = -beta * book`. Gross exposure is therefore `1 + |beta|` per unit book: the legs are not renormalized to unit notional. Drawdown and turnover are not on the same scale as the single-asset books. Sharpe is scale-free. Mean reversion and this book still default `regime_cutoff` to 0.85. Momentum still leaves it unset. Identity and Kalman still report `regime_prob = 0`, so the pause fires only for HMM and LeWM.
 
 PnL is `pos_a_t * ret_a_{t+1} + pos_b_t * ret_b_{t+1} - fee_bps * 1e-4 * (|d pos_a| + |d pos_b|)`, with both legs starting at 0. Turnover is the mean of `|d pos_a| + |d pos_b|`. A scalar book is unchanged: one position, one return, one fee.
 
-`--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. `--filter-on a` trains them on leg A only and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
+`--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. That frame has no OHLCV, so LeWM's high-low-range and log-volume channels are 0 and the model sees fewer inputs than in the Phase 3 BTC run. `--filter-on a` keeps leg-A OHLCV and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
 
-`--seeds` stays a list. Use more than one seed on a real run. `--overlay-ablation` also scores LeWM with the regime pause only, the surprise shrink only, the vol cap only, and the full overlay. Those rows are not mixed into the LeWM-minus-baseline table. The summary still prints LeWM minus each baseline, with N, the sign count, the per-window deltas, and a bootstrap CI only when N is at least 8.
+`--seeds` stays a list. Use more than one seed on a real run. `--overlay-ablation` also scores LeWM with the regime pause only, the surprise shrink only, the vol cap only, and the full overlay. Those rows are not mixed into the LeWM-minus-baseline table. For momentum, which has no regime cutoff, the "regime" ablation is a no-op and is labeled `regime(none)`. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades`, `active_fraction`, and for the pairs book the start-of-test hedge, optional end-of-test beta, train-spread persistence, and mean gross exposure.
 
 No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour run:
 
 ```text
-!git checkout main && pip install -q -e .
+%cd /kaggle/working/fin-lewm-harness
+!git fetch origin && git checkout main && git pull && pip install -q -e .
 !python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
 !python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --out /kaggle/working/wf_btc_eth_1h_pairs
 ```

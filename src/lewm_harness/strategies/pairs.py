@@ -106,6 +106,36 @@ def _log_prices(frame: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return np.log(close_a), np.log(close_b)
 
 
+def train_spread_persistence(spreads: np.ndarray) -> dict[str, float]:
+    """ADF of the train residual when statsmodels is installed, else AR(1) half-life.
+
+    Half-life is ``-ln(2) / ln(phi)`` for the AR(1) coefficient of the level.
+    It is NaN when ``phi`` is outside ``(0, 1)``.
+    """
+
+    values = np.asarray(spreads, dtype=np.float64)
+    adf_stat = float("nan")
+    half_life = float("nan")
+    phi = float("nan")
+    if values.size >= 8:
+        try:
+            from statsmodels.tsa.stattools import adfuller
+
+            adf_stat = float(adfuller(values, maxlag=1, regression="c", autolag=None)[0])
+        except Exception:
+            adf_stat = float("nan")
+        centered = values - float(values.mean())
+        if centered.size >= 3:
+            lag = centered[:-1]
+            nxt = centered[1:]
+            denom = float(np.dot(lag, lag))
+            if denom > 1e-18:
+                phi = float(np.dot(lag, nxt) / denom)
+                if 0.0 < phi < 1.0:
+                    half_life = float(-np.log(2.0) / np.log(phi))
+    return {"adf_stat": adf_stat, "ar1_phi": phi, "half_life": half_life}
+
+
 def build_pair_filter_frames(
     train_df: pd.DataFrame,
     test_df: pd.DataFrame,

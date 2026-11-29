@@ -151,7 +151,13 @@ def test_online_rolling_beta_matches_the_path_and_ignores_the_future() -> None:
     assert stepped(lookback)[-1] != pytest.approx(betas[-1])
 
 
-def test_position_stays_flat_until_the_z_window_is_full() -> None:
+def test_short_history_stays_flat_until_the_z_window_is_full() -> None:
+    """Cold start without a long train sample: stay flat until 30 spreads exist.
+
+    The monthly walk-forward warm-starts from the train spreads, so this path
+    is the short-history case, not the production reset after a 6-month fit.
+    """
+
     log_a, log_b = _logs(20, 4)
     frame = pd.DataFrame(
         {
@@ -402,3 +408,143 @@ def test_synthetic_two_leg_walk_forward_finishes(tmp_path: Path) -> None:
     assert set(windows["strategy"]) == {"pairs_stat_arb"}
     assert set(windows["filter"]) == {"identity", "kalman", "hmm", "lewm"}
     assert "flat_fraction" in windows.columns
+    assert "n_trades" in windows.columns
+    assert "active_fraction" in windows.columns
+    assert "hedge_beta" in windows.columns
+    assert "ties within" in summary
+    assert "return_mean=" in summary
+
+
+def test_sign_counts_treat_float_noise_as_ties() -> None:
+    from lewm_harness.engine.monthly_walk import _sign_counts
+
+    tiny = np.array([1e-15, -1e-15], dtype=np.float64)
+    assert _sign_counts(tiny) == (0, 0, 2)
+    normal = np.array([0.5, -0.5], dtype=np.float64)
+    assert _sign_counts(normal) == (1, 1, 0)
+    mixed = np.array([0.5, 1e-12, -0.5], dtype=np.float64)
+    assert _sign_counts(mixed) == (1, 1, 1)
+
+
+def test_expanding_and_rolling_differ_when_the_window_is_short() -> None:
+    log_a, log_b = _logs(40, 11)
+    _, expanding = hedge_path(log_a, log_b, "expanding_ols", 20, 8)
+    _, rolling = hedge_path(log_a, log_b, "rolling_ols", 20, 8)
+    assert expanding[-1] != pytest.approx(rolling[-1])
+    assert not np.allclose(expanding[20:], rolling[20:])
+
+
+def test_beta_drift_fee_on_a_constant_book() -> None:
+    log_a, log_b = _logs(40, 12)
+    close_a = np.exp(log_a)
+    close_b = np.exp(log_b)
+    ret_a = np.zeros(40)
+    ret_b = np.zeros(40)
+    ret_a[1:] = close_a[1:] / close_a[:-1] - 1.0
+    ret_b[1:] = close_b[1:] / close_b[:-1] - 1.0
+    frame = pd.DataFrame(
+        {
+            "ts": np.arange(40) * 3_600_000,
+            "close": close_a,
+            "ret": ret_a,
+            "close_a": close_a,
+            "close_b": close_b,
+            "ret_a": ret_a,
+            "ret_b": ret_b,
+        }
+    )
+
+    class _ConstantBook(PairsStatArbStrategy):
+        def step(self, obs: Bar, state: FilterState) -> float:
+            if obs.close_a is None or obs.close_b is None:
+                raise KeyError("need both legs")
+            log_a_t = float(np.log(obs.close_a))
+            log_b_t = float(np.log(obs.close_b))
+            self._hist_a.append(log_a_t)
+            self._hist_b.append(log_b_t)
+            self.alpha_, self.beta_ = self._coefficients()
+            return 1.0
+
+    strategy = _ConstantBook(
+        window=5,
+        hedge_mode="expanding_ols",
+        rolling_bars=8,
+        surprise_scale=0.0,
+        regime_cutoff=None,
+        vol_overlay=False,
+    )
+    strategy.fit(frame.iloc[:20])
+    fee_bps = 10.0
+    test = frame.iloc[20:].reset_index(drop=True)
+    result = run_backtest(test, IdentityFilter(), strategy, fee_bps=fee_bps)
+    assert result.positions.shape == (len(test) - 1, 2)
+    np.testing.assert_allclose(result.positions[:, 0], 1.0)
+    pos_b = result.positions[:, 1]
+    fee_rate = fee_bps * 1e-4
+    # After the entry bar, pos_a is flat at 1, so later fees are only |d pos_b|.
+    fees_after_entry = fee_rate * float(np.sum(np.abs(np.diff(pos_b))))
+    gross = (
+        result.positions[:, 0] * test["ret_a"].to_numpy()[1:]
+        + result.positions[:, 1] * test["ret_b"].to_numpy()[1:]
+    )
+    actual_fees = gross - result.pnl
+    assert fees_after_entry > 0.0
+    assert float(np.sum(actual_fees[1:])) == pytest.approx(fees_after_entry)
+
+
+def test_online_hedge_walk_forward_ignores_perturbed_test_legs(tmp_path: Path) -> None:
+    frame = _monthly_pair(9)
+    config = TrainConfig(epochs=1, n_steps=160, seq_len=8, patience=2, batch_size=32, pred_hop=1)
+    labels = month_labels(frame)
+    months = list(dict.fromkeys(labels.tolist()))
+    train = frame.loc[labels.isin(months[:2])].reset_index(drop=True)
+    held_out = frame.loc[labels.isin([months[2]])].reset_index(drop=True)
+    for mode in ("expanding_ols", "rolling_ols"):
+        out_a = tmp_path / f"{mode}_a"
+        out_b = tmp_path / f"{mode}_b"
+        spec = PairSpec("BTCUSDT", "ETHUSDT", hedge_mode=mode, filter_on="spread")
+        kwargs = dict(
+            config=config,
+            seeds=[0],
+            train_months=2,
+            test_months=1,
+            step_months=1,
+            device=resolve_device("cpu"),
+            use_amp=False,
+            fee_bps=4.0,
+            interval="5m",
+            pair=spec,
+        )
+        run_monthly_walk_forward(frame, out_a, **kwargs)
+        base_fit, _ = build_pair_filter_frames(
+            train, held_out, hedge_mode=mode, filter_on="spread", rolling_bars=48
+        )
+        hedge = PairsStatArbStrategy(hedge_mode=mode, window=10, rolling_bars=48)
+        hedge.fit(train)
+        train_spreads = np.asarray(hedge._train_spreads, dtype=np.float64).copy()
+        for column in ("close_a", "close_b"):
+            perturbed = frame.copy()
+            mask = labels.isin([months[2]]).to_numpy()
+            perturbed.loc[mask, column] = perturbed.loc[mask, column].to_numpy() * 3.0 + 9.0
+            ret_name = "ret_a" if column.endswith("a") else "ret_b"
+            perturbed.loc[mask, ret_name] = 0.2
+            run_monthly_walk_forward(perturbed, out_b / column, **kwargs)
+            left = torch.load(out_a / "checkpoints" / "w0_s0" / "best.pt", map_location="cpu", weights_only=False)
+            right = torch.load(
+                out_b / column / "checkpoints" / "w0_s0" / "best.pt",
+                map_location="cpu",
+                weights_only=False,
+            )
+            for key in left["model"]:
+                assert torch.equal(left["model"][key], right["model"][key])
+            np.testing.assert_array_equal(np.asarray(left["feature_mean"]), np.asarray(right["feature_mean"]))
+            np.testing.assert_array_equal(np.asarray(left["feature_std"]), np.asarray(right["feature_std"]))
+            train_b = perturbed.loc[labels.isin(months[:2])].reset_index(drop=True)
+            test_b = perturbed.loc[mask].reset_index(drop=True)
+            other_fit, _ = build_pair_filter_frames(
+                train_b, test_b, hedge_mode=mode, filter_on="spread", rolling_bars=48
+            )
+            pd.testing.assert_frame_equal(base_fit, other_fit)
+            other = PairsStatArbStrategy(hedge_mode=mode, window=10, rolling_bars=48)
+            other.fit(train_b)
+            np.testing.assert_array_equal(train_spreads, np.asarray(other._train_spreads, dtype=np.float64))

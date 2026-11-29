@@ -42,14 +42,58 @@ def position_flat_fraction(positions: np.ndarray) -> float:
     return float(np.mean(np.all(values == 0.0, axis=1)))
 
 
+def position_change_sizes(positions: np.ndarray) -> np.ndarray:
+    """Absolute turnover per decision bar, including the move off a flat start.
+
+    A scalar book is ``|d pos|``. A two-leg book is ``|d pos_a| + |d pos_b|``.
+    """
+
+    values = np.asarray(positions, dtype=np.float64)
+    if values.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    if values.ndim == 1:
+        return np.abs(np.diff(values, prepend=0.0))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    prepend = np.zeros((1, values.shape[1]), dtype=np.float64)
+    return np.abs(np.diff(values, axis=0, prepend=prepend)).sum(axis=1)
+
+
+def count_trades(positions: np.ndarray, *, eps: float = 0.0) -> int:
+    """Number of bars whose absolute position change exceeds ``eps``."""
+
+    changes = position_change_sizes(positions)
+    if changes.size == 0:
+        return 0
+    return int(np.sum(changes > eps))
+
+
+def active_fraction(positions: np.ndarray, *, eps: float = 0.0) -> float:
+    """Fraction of decision bars with a non-zero absolute position change."""
+
+    changes = position_change_sizes(positions)
+    if changes.size == 0:
+        return 0.0
+    return float(np.mean(changes > eps))
+
+
+def gross_exposure_mean(positions: np.ndarray) -> float:
+    """Mean absolute exposure. Two legs sum ``|pos_a| + |pos_b|``."""
+
+    values = np.asarray(positions, dtype=np.float64)
+    if values.size == 0:
+        return 0.0
+    if values.ndim == 1:
+        return float(np.mean(np.abs(values)))
+    if values.ndim != 2:
+        raise ValueError("positions must be 1d or 2d")
+    return float(np.mean(np.abs(values).sum(axis=1)))
+
+
 def _turnover(positions: np.ndarray) -> float:
     """Mean absolute position change. Two legs add ``|d pos_a| + |d pos_b|``."""
 
-    if positions.ndim == 1:
-        changes = np.abs(np.diff(positions, prepend=0.0))
-        return float(changes.mean()) if changes.size else 0.0
-    prepend = np.zeros((1, positions.shape[1]), dtype=np.float64)
-    changes = np.abs(np.diff(positions, axis=0, prepend=prepend)).sum(axis=1)
+    changes = position_change_sizes(positions)
     return float(changes.mean()) if changes.size else 0.0
 
 
