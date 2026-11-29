@@ -201,7 +201,11 @@ def run_monthly_walk_forward(
     if not reuse_checkpoints and windows_path.exists():
         windows_path.unlink()
     expected_rows = _expected_rows(len(strategies), overlay_ablation)
-    done = _completed_pairs(windows_path, expected_rows) if reuse_checkpoints else set()
+    done = (
+        _completed_pairs(windows_path, expected_rows, fee_bps, overlay_sizing)
+        if reuse_checkpoints
+        else set()
+    )
     start = 0
     window_id = 0
     while start + train_months + test_months <= len(months):
@@ -1012,14 +1016,37 @@ def _expected_rows(n_strategies: int, overlay_ablation: bool) -> int:
     return n_strategies * len(_FILTERS)
 
 
-def _completed_pairs(path: Path, expected: int) -> set[tuple[int, int]]:
+def _completed_pairs(
+    path: Path,
+    expected: int,
+    fee_bps: float,
+    overlay_sizing: str,
+) -> set[tuple[int, int]]:
+    """Return (window, seed) pairs that already match this scoring config.
+
+    Checkpoint hashes ignore fee_bps and overlay_sizing (scoring-only). A prior
+    run into the same ``--out`` with a different fee or sizing must still be
+    rescored; older rows that lack those columns are never treated as done.
+    """
+
     if not path.is_file():
         return set()
     frame = pd.read_csv(path)
     if frame.empty:
         return set()
-    counts = frame.groupby(["window", "seed"]).size()
-    return {(int(window), int(seed)) for (window, seed), count in counts.items() if int(count) >= expected}
+    if "fee_bps" not in frame.columns or "overlay_sizing" not in frame.columns:
+        return set()
+    done: set[tuple[int, int]] = set()
+    for (window, seed), group in frame.groupby(["window", "seed"], sort=False):
+        if int(len(group)) < expected:
+            continue
+        fees = group["fee_bps"].to_numpy(dtype=np.float64)
+        if not np.isclose(fees, float(fee_bps)).all():
+            continue
+        if not (group["overlay_sizing"].astype(str) == overlay_sizing).all():
+            continue
+        done.add((int(window), int(seed)))
+    return done
 
 
 def _overlay_kwargs(mode: str, regime_cutoff: float | None) -> dict:

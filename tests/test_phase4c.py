@@ -21,32 +21,28 @@ from lewm_harness.engine.metrics import (
 )
 from lewm_harness.engine.monthly_walk import PairSpec, run_monthly_walk_forward
 from lewm_harness.filters.identity import IdentityFilter
+from lewm_harness.strategies.base import Strategy
 from lewm_harness.strategies.mean_reversion import MeanReversionStrategy
 from lewm_harness.strategies.pairs import PairsStatArbStrategy
 from lewm_harness.types import FilterState
 from lewm_harness.world_model.train import TrainConfig, resolve_device
 
-_INVARIANT_DRAWS = 2500
-_OVERLAY_MODES = ("full", "regime", "surprise", "vol", "none")
+_PATH_DRAWS = 500
 _SIZINGS = ("every_bar", "at_entry")
 
 
-def _mode_kwargs(mode: str) -> dict:
-    if mode == "full":
-        return {"surprise_scale": 1.0, "vol_overlay": True, "regime_cutoff": 0.85}
-    if mode == "regime":
-        return {"surprise_scale": 0.0, "vol_overlay": False, "regime_cutoff": 0.85}
-    if mode == "surprise":
-        return {"surprise_scale": 1.0, "vol_overlay": False, "regime_cutoff": None}
-    if mode == "vol":
-        return {"surprise_scale": 0.0, "vol_overlay": True, "regime_cutoff": None}
-    if mode == "none":
-        return {"surprise_scale": 0.0, "vol_overlay": False, "regime_cutoff": None}
-    raise ValueError(mode)
-
-
-def _strategy(mode: str, sizing: str) -> MeanReversionStrategy:
-    return MeanReversionStrategy(window=5, **_mode_kwargs(mode), overlay_sizing=sizing, target_vol=0.02)
+def _random_strategy(rng: np.random.Generator) -> MeanReversionStrategy:
+    cutoff = rng.choice([None, 0.5, 0.85])
+    target = None if rng.random() < 0.4 else float(rng.uniform(0.005, 0.05))
+    return MeanReversionStrategy(
+        window=5,
+        surprise_scale=float(rng.uniform(0.0, 2.0)),
+        surprise_threshold=float(rng.choice([0.0, 0.5, 1.0])),
+        regime_cutoff=None if cutoff is None else float(cutoff),
+        target_vol=target,
+        vol_overlay=bool(rng.integers(0, 2)),
+        overlay_sizing=str(rng.choice(_SIZINGS)),
+    )
 
 
 def _random_state(rng: np.random.Generator) -> FilterState:
@@ -58,26 +54,142 @@ def _random_state(rng: np.random.Generator) -> FilterState:
     )
 
 
-def test_overlay_never_opens_or_flips_sign_property() -> None:
-    rng = np.random.default_rng(11)
-    checked = 0
-    for _ in range(_INVARIANT_DRAWS):
-        mode = str(rng.choice(_OVERLAY_MODES))
-        sizing = str(rng.choice(_SIZINGS))
-        strategy = _strategy(mode, sizing)
-        strategy.bind_runtime_vol_target(0.02)
-        raw = float(rng.choice([-1.0, 0.0, 1.0]))
-        if rng.random() < 0.5:
-            raw = float(rng.uniform(-1.0, 1.0))
-        state = _random_state(rng)
-        out = strategy.apply_overlay(raw, state)
-        checked += 1
+def _random_raw_path(rng: np.random.Generator, length: int) -> list[float]:
+    path: list[float] = []
+    while len(path) < length:
+        kind = str(rng.choice(["flat", "long", "short", "cont", "flip"]))
+        run = int(rng.integers(1, 8))
+        if kind == "flip" and path:
+            previous = path[-1]
+            sign = -1.0 if previous >= 0.0 else 1.0
+            path.append(sign)
+            continue
+        for _ in range(run):
+            if len(path) >= length:
+                break
+            if kind == "flat":
+                path.append(0.0)
+            elif kind == "long":
+                path.append(1.0)
+            elif kind == "short":
+                path.append(-1.0)
+            else:
+                path.append(float(rng.uniform(-1.0, 1.0)))
+    return path
+
+
+def _every_bar_product(strategy: Strategy, state: FilterState) -> float:
+    surprise, vol = strategy._overlay_multipliers(state)
+    return float(surprise * vol)
+
+
+def _paused(strategy: Strategy, state: FilterState) -> bool:
+    return strategy.regime_cutoff is not None and state.regime_prob > strategy.regime_cutoff
+
+
+def _assert_overlay_path(strategy: Strategy, raws: list[float], states: list[FilterState]) -> None:
+    """Raise AssertionError if any bar violates the overlay contract."""
+
+    strategy._reset_overlay_state()
+    reference = float(strategy.target_vol) if strategy.target_vol is not None else 0.02
+    strategy.bind_runtime_vol_target(reference)
+    held: float | None = None
+    prev_raw = 0.0
+    prev_paused = True
+    for raw, state in zip(raws, states):
+        out = float(strategy.apply_overlay(raw, state))
+        paused = _paused(strategy, state)
         if raw == 0.0:
+            assert out == 0.0
+        if paused:
             assert out == 0.0
         assert abs(out) <= abs(raw) + 1e-15
         if out != 0.0:
             assert np.sign(out) == np.sign(raw)
-    assert checked == _INVARIANT_DRAWS
+        if strategy.overlay_sizing == "at_entry":
+            if raw == 0.0 or paused:
+                held = None
+            else:
+                sign = 1.0 if raw > 0.0 else -1.0
+                prev_sign = 1.0 if prev_raw > 0.0 else (-1.0 if prev_raw < 0.0 else 0.0)
+                new_run = held is None or prev_raw == 0.0 or prev_paused or sign != prev_sign
+                ratio = out / raw
+                if new_run:
+                    assert ratio == pytest.approx(_every_bar_product(strategy, state), abs=1e-12)
+                    held = ratio
+                else:
+                    assert ratio == pytest.approx(held, abs=1e-12)
+        prev_raw = raw
+        prev_paused = paused
+
+
+def _run_path_invariants(rng: np.random.Generator, draws: int, factory) -> int:
+    checked = 0
+    for _ in range(draws):
+        strategy = factory(rng)
+        length = int(rng.integers(20, 61))
+        raws = _random_raw_path(rng, length)
+        states = [_random_state(rng) for _ in range(length)]
+        _assert_overlay_path(strategy, raws, states)
+        checked += 1
+    return checked
+
+
+def test_overlay_path_invariants_are_stateful() -> None:
+    rng = np.random.default_rng(11)
+    checked = _run_path_invariants(rng, _PATH_DRAWS, _random_strategy)
+    assert checked == _PATH_DRAWS
+
+
+class _HeldOnFlatBug(MeanReversionStrategy):
+    """Mutation: at_entry returns the held book when raw is flat (must be caught)."""
+
+    def apply_overlay(self, raw_position: float, state: FilterState) -> float:
+        raw = float(raw_position)
+        if raw == 0.0:
+            if self.overlay_sizing == "at_entry" and self._held_multiplier is not None:
+                return float(np.clip(self._held_sign * self._held_multiplier, -1.0, 1.0))
+            self._reset_overlay_state()
+            return 0.0
+        if self.regime_cutoff is not None and state.regime_prob > self.regime_cutoff:
+            self._reset_overlay_state()
+            return 0.0
+        if self.overlay_sizing == "every_bar":
+            surprise_multiplier, vol_multiplier = self._overlay_multipliers(state)
+            return float(np.clip(raw * surprise_multiplier * vol_multiplier, -1.0, 1.0))
+        sign = 1.0 if raw > 0.0 else -1.0
+        if self._held_multiplier is None or self._held_sign != sign:
+            surprise_multiplier, vol_multiplier = self._overlay_multipliers(state)
+            self._held_multiplier = surprise_multiplier * vol_multiplier
+            self._held_sign = sign
+        return float(np.clip(raw * self._held_multiplier, -1.0, 1.0))
+
+
+def test_path_invariant_mutation_guard_catches_held_on_flat() -> None:
+    calm = FilterState(filtered_price=100.0, regime_prob=0.0, surprise=0.0, pred_vol=0.02)
+    buggy = _HeldOnFlatBug(
+        window=5,
+        surprise_scale=1.0,
+        vol_overlay=True,
+        regime_cutoff=None,
+        target_vol=0.02,
+        overlay_sizing="at_entry",
+    )
+    with pytest.raises(AssertionError):
+        _assert_overlay_path(buggy, [1.0, 1.0, 0.0], [calm, calm, calm])
+
+    def factory(rng: np.random.Generator) -> MeanReversionStrategy:
+        return _HeldOnFlatBug(
+            window=5,
+            surprise_scale=1.0,
+            vol_overlay=True,
+            regime_cutoff=None,
+            target_vol=0.02,
+            overlay_sizing="at_entry",
+        )
+
+    with pytest.raises(AssertionError):
+        _run_path_invariants(np.random.default_rng(0), draws=80, factory=factory)
 
 
 def test_at_entry_holds_size_while_raw_stays_invested() -> None:
@@ -314,6 +426,44 @@ def test_fee_and_sizing_do_not_bust_checkpoint_hash(
         overlay_ablation=True,
         **base,
     )
+
+
+def test_same_out_fee_or_sizing_change_rescores_without_retrain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = _pair_frame(seed=12)
+    spec = PairSpec("BTCUSDT", "ETHUSDT", hedge_mode="train_ols", filter_on="spread")
+    out = tmp_path / "rescore"
+    base = dict(
+        config=TrainConfig(epochs=1, n_steps=120, seq_len=8, patience=2, batch_size=32, pred_hop=1),
+        seeds=[0],
+        train_months=2,
+        test_months=1,
+        step_months=1,
+        device=resolve_device("cpu"),
+        use_amp=False,
+        interval="5m",
+        pair=spec,
+        reuse_checkpoints=True,
+    )
+    run_monthly_walk_forward(frame, out, fee_bps=4.0, overlay_sizing="every_bar", **base)
+    first = pd.read_csv(out / "windows.csv")
+    checkpoints = sorted((out / "checkpoints").glob("*/best.pt"))
+    assert checkpoints
+    mtimes = {path: path.stat().st_mtime_ns for path in checkpoints}
+
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("run_training must not run when rescoring fee/sizing")
+
+    monkeypatch.setattr(monthly_walk, "run_training", _boom)
+    run_monthly_walk_forward(frame, out, fee_bps=0.0, overlay_sizing="at_entry", **base)
+    second = pd.read_csv(out / "windows.csv")
+    assert len(second) == len(first)
+    assert (second["fee_bps"] == 0.0).all()
+    assert (second["overlay_sizing"] == "at_entry").all()
+    for path in checkpoints:
+        assert path.stat().st_mtime_ns == mtimes[path]
+
 
 
 def test_synthetic_smoke_at_entry_ablation(tmp_path: Path) -> None:
