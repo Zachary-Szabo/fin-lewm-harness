@@ -2,10 +2,17 @@
 
 Downloads 30-minute regular-session bars into the same parquet layout the
 Binance loader already understands: ``{out}/{symbol}/30m/{symbol}-30m-YYYY-MM.parquet``.
+
+Only ``30Min`` is supported. Alpaca ``1Hour`` bars sit on clock hours and mix
+pre-market into the 09:00 bar, so they disagree with ``periods_per_year=1638``.
+
+The last kept RTH bar starts at 15:30 ET; the 16:00:00 closing-auction print
+falls in the next (dropped) bar and is excluded.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -41,8 +48,11 @@ def download_alpaca_bars(
 ) -> list[Path]:
     """Fetch SIP bars, filter to RTH, and write one parquet per calendar month."""
 
-    if timeframe not in ("30Min", "1Hour", "1Day"):
-        raise ValueError(f"unsupported Alpaca timeframe {timeframe!r}")
+    if timeframe != "30Min":
+        raise ValueError(
+            f"unsupported Alpaca timeframe {timeframe!r}; Phase 5 only supports 30Min "
+            "(Alpaca 1Hour mixes pre-market into the 09:00 clock bar)"
+        )
     months = iter_months(start, end)
     if not allow_holdout:
         blocked = [f"{year:04d}-{month:02d}" for year, month in months if f"{year:04d}-{month:02d}" >= holdout_start]
@@ -64,6 +74,8 @@ def download_alpaca_bars(
 
         session = requests.Session()
     start_ts, end_ts = _month_range_utc(start, end)
+    start_ms = _rfc3339_to_ms(start_ts)
+    end_ms = _rfc3339_to_ms(end_ts)
     rows = _fetch_all_bars(
         session,
         symbol=symbol,
@@ -76,11 +88,29 @@ def download_alpaca_bars(
         secret=secret,
     )
     frame = _bars_to_frame(rows, rth_only=rth_only)
+    if not frame.empty:
+        # Defensive: drop any row outside [start, end) even if the API already filtered.
+        frame = frame[(frame["ts"] >= start_ms) & (frame["ts"] < end_ms)].reset_index(drop=True)
     if frame.empty:
         raise ValueError(f"no bars returned for {symbol} {timeframe} {start}..{end}")
-    interval_dir = _interval_dirname(timeframe)
+    interval_dir = "30m"
     root = Path(out) / symbol / interval_dir
     root.mkdir(parents=True, exist_ok=True)
+    source_path = root / "SOURCE.json"
+    source_path.write_text(
+        json.dumps(
+            {
+                "source": "alpaca",
+                "session": "us_equity_rth",
+                "symbol": symbol,
+                "feed": feed,
+                "adjustment": adjustment,
+            },
+            sort_keys=True,
+            indent=2,
+        )
+        + "\n"
+    )
     written: list[Path] = []
     counts: dict[str, int] = {}
     stamps = pd.to_datetime(frame["ts"], unit="ms", utc=True)
@@ -96,10 +126,6 @@ def download_alpaca_bars(
     return written
 
 
-def _interval_dirname(timeframe: str) -> str:
-    return {"30Min": "30m", "1Hour": "1h", "1Day": "1d"}[timeframe]
-
-
 def _month_range_utc(start: str, end: str) -> tuple[str, str]:
     start_year, start_month = (int(part) for part in start.split("-"))
     end_year, end_month = (int(part) for part in end.split("-"))
@@ -109,6 +135,10 @@ def _month_range_utc(start: str, end: str) -> tuple[str, str]:
     else:
         end_dt = datetime(end_year, end_month + 1, 1, tzinfo=timezone.utc)
     return start_dt.isoformat().replace("+00:00", "Z"), end_dt.isoformat().replace("+00:00", "Z")
+
+
+def _rfc3339_to_ms(stamp: str) -> int:
+    return int(pd.Timestamp(stamp).value // 1_000_000)
 
 
 def _fetch_all_bars(

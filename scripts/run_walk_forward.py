@@ -19,11 +19,13 @@ if str(_SRC) not in sys.path:
 from lewm_harness.data.binance import assert_single_symbol, load_aligned_pair, load_ohlcv_parquet
 from lewm_harness.engine.holdout import (
     assert_dev_frame_has_no_holdout,
+    assert_session_matches_frame,
     current_head,
     prepare_holdout_run,
     write_holdout_manifest,
 )
 from lewm_harness.engine.monthly_walk import PairSpec, run_monthly_walk_forward
+from lewm_harness.engine.phase5 import git_dirty, git_head, resolve_prereg_commit
 from lewm_harness.world_model.train import TrainConfig, resolve_device
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +102,7 @@ def main(argv: list[str] | None = None) -> None:
         )
     strategies = list(args.strategies) if args.strategies is not None else None
     cli_args = _cli_args_dict(args)
+    cli_args.update(_git_meta(_REPO_ROOT))
     selection = None
     if args.holdout:
         frame, strategies, selection = prepare_holdout_run(
@@ -116,6 +119,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         cli_args["strategies"] = strategies
     else:
+        assert_session_matches_frame(frame, args.session)
         assert_dev_frame_has_no_holdout(frame, args.session)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -158,6 +162,19 @@ def main(argv: list[str] | None = None) -> None:
     print(result.summary_text, end="")
     print(f"windows={result.windows_path}")
     print(f"summary={result.summary_path}")
+
+
+def _git_meta(repo_root: Path) -> dict:
+    meta = {
+        "git_head": git_head(repo_root),
+        "git_dirty": git_dirty(repo_root),
+        "prereg_commit": None,
+    }
+    try:
+        meta["prereg_commit"] = resolve_prereg_commit(repo_root)
+    except SystemExit:
+        meta["prereg_commit"] = None
+    return meta
 
 
 def _cli_args_dict(args: argparse.Namespace) -> dict:

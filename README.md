@@ -340,14 +340,16 @@ Save Version after this cell. The fee-0 run is diagnostic only.
 !cat /kaggle/working/phase5_selection.json
 ```
 
-If it prints `STOP`, do not run cell 4.
+If it prints `STOP`, do not run cell 4. Save Version after this cell so `phase5_selection.json` survives.
 
 **Cell 4 — 2025 holdout (once, only on PROCEED)**
 
+Re-download 2024-07..2025-12 in one call (`adjustment=all` as-of) into a separate holdout cache so training and test months share one dividend adjustment date.
+
 ```text
-!python scripts/download_alpaca.py --symbol QQQ --timeframe 30Min --start 2025-01 --end 2025-12 --out data/alpaca --holdout
-!python scripts/run_walk_forward.py --data data/alpaca/QQQ/30m --interval 30m --session us_equity_rth --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --seq-len 16 --fee-bps 1 --overlay-ablation --overlay-sizing at_entry --holdout --selection /kaggle/working/phase5_selection.json --out /kaggle/working/wf_qqq_30m_holdout
+!python scripts/download_alpaca.py --symbol QQQ --timeframe 30Min --start 2024-07 --end 2025-12 --out data/alpaca_holdout --holdout
+!python scripts/run_walk_forward.py --data data/alpaca_holdout/QQQ/30m --interval 30m --session us_equity_rth --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --seq-len 16 --fee-bps 1 --overlay-ablation --overlay-sizing at_entry --holdout --selection /kaggle/working/phase5_selection.json --out /kaggle/working/wf_qqq_30m_holdout
 !cat /kaggle/working/wf_qqq_30m_holdout/summary.txt /kaggle/working/wf_qqq_30m_holdout/holdout_manifest.json
 ```
 
-Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`.
+Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`. A second holdout attempt is refused by `HOLDOUT_STARTED.json` under the dev out; deleting that ledger by hand leaves a visible trace.

@@ -21,7 +21,12 @@ from lewm_harness.data.alpaca import download_alpaca_bars
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--symbol", required=True)
-    parser.add_argument("--timeframe", default="30Min", choices=("30Min", "1Hour", "1Day"))
+    parser.add_argument(
+        "--timeframe",
+        default="30Min",
+        choices=("30Min",),
+        help="Only 30Min is supported (Alpaca 1Hour mixes pre-market)",
+    )
     parser.add_argument("--start", required=True, help="YYYY-MM, inclusive")
     parser.add_argument("--end", required=True, help="YYYY-MM, inclusive")
     parser.add_argument("--out", default="data/alpaca")

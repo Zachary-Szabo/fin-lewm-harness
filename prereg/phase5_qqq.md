@@ -9,6 +9,11 @@ or `prereg/` since that commit.
 - QQQ, Alpaca SIP, `adjustment=all`, 30-minute regular-session bars (13 per day),
   America/New_York calendar.
 - Overnight and weekend gaps are included in the first bar's return.
+- The last kept RTH bar starts at 15:30 ET; the 16:00:00 closing-auction print
+  falls in the next bar and is excluded.
+- `adjustment=all` back-adjusts with dividends known at download time. The
+  holdout cell re-downloads 2024-07..2025-12 in one call into
+  `data/alpaca_holdout` so training and test months share one as-of date.
 - `session=us_equity_rth`, `periods_per_year=3276`.
 
 ## Strategies
@@ -76,21 +81,14 @@ perps Strategy Factory.
 
 ## Prediction answers (before any run)
 
-1. **Higher raw (`none`) Sharpe on QQQ 2022–24:** momentum. The 2023–24 bull
-   dominates the sample for a trend book; mean reversion is likely weaker
-   through the sustained uptrend even if it helps in 2022.
-2. **`lewm_surprise - identity_surprise` on dev:** a small positive for mean
-   reversion is plausible (~0.1–0.4 Sharpe) if LeWM's surprise is more
-   informative than Identity's `|ret|/pred_vol`; near zero or mixed for
-   momentum. Uncertainty is high.
-3. **Any of the four candidates with `ci_low > 0`?** Possibly not. With
-   selection over four noisy estimates and per-window SD ~1–1.5, clearing zero
-   is a high bar. Stopping at dev is an acceptable, honest outcome.
-4. **Gut for a "real" holdout delta:** mean paired delta around +0.3 or larger
-   with a CI that excludes zero at N = 12. The pre-registered pass bar above
-   still governs; this is only a gut check.
-5. **Why 30-minute bars matter more for LeWM than Identity:** LeWM trains on
-   sequences; more bars per train window improve fit and shrink the cold-start
-   fraction of each test month. Identity is an online per-bar filter that does
-   not need long sequences, so the same clock mainly changes annualization and
-   overnight-gap density for it.
+To be filled in by Zach before the dev run; commit, then run cell 1.
+
+1. Which strategy will have the higher raw (`none`) Sharpe on QQQ 2022–24:
+   mean reversion or momentum?
+2. Will `lewm_surprise - identity_surprise` be positive for either strategy on
+   dev? Give a guess and a rough size.
+3. Will any of the 4 dev candidates have a CI lower bound > 0? If not, the
+   project ends at dev. Are you OK with that outcome?
+4. If the dev gate passes, what holdout delta would you call "real"?
+5. Why does choosing 30-minute bars instead of daily bars matter more for
+   LeWM than for the Identity filter?
