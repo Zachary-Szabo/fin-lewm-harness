@@ -17,6 +17,7 @@ import pandas as pd
 
 from lewm_harness.data.alpaca import EQUITY_HOLDOUT_START
 from lewm_harness.engine.phase5 import (
+    assert_prereg_dev_args,
     file_sha256,
     recompute_from_dev_out,
     resolve_prereg_commit,
@@ -83,24 +84,28 @@ def prepare_holdout_run(
     train_months: int,
     test_months: int,
     step_months: int,
+    holdout_resume: bool = False,
 ) -> tuple[pd.DataFrame, list[str], dict[str, Any]]:
     """Validate holdout mode and return the sliced frame, strategies, and selection."""
 
-    if reuse_checkpoints:
-        raise SystemExit("--reuse-checkpoints is refused in holdout mode")
     out = Path(out_dir)
-    if (out / "windows.csv").exists():
-        raise SystemExit(f"holdout out dir already has windows.csv: {out / 'windows.csv'}")
     selection = load_selection(selection_path)
     if "dev_out" not in selection:
         raise SystemExit("selection.dev_out is missing")
     dev_out = Path(selection["dev_out"])
     ledger = dev_out / HOLDOUT_LEDGER
-    if ledger.is_file():
-        raise SystemExit(
-            f"holdout already started ({ledger}); delete HOLDOUT_STARTED.json by hand to retry "
-            "(that deletion is a visible trace)"
-        )
+    if holdout_resume:
+        _assert_holdout_resume(ledger=ledger, out=out, selection_path=selection_path, cli_args=cli_args)
+    else:
+        if reuse_checkpoints:
+            raise SystemExit("--reuse-checkpoints is refused in holdout mode (use --holdout-resume)")
+        if (out / "windows.csv").exists():
+            raise SystemExit(f"holdout out dir already has windows.csv: {out / 'windows.csv'}")
+        if ledger.is_file():
+            raise SystemExit(
+                f"holdout already started ({ledger}); use --holdout-resume for the same --out, "
+                "or delete HOLDOUT_STARTED.json by hand to start fresh (that deletion is a visible trace)"
+            )
     paired_path = dev_out / "overlay_ablation_paired.csv"
     run_args_path = dev_out / "run_args.json"
     if not paired_path.is_file() or not run_args_path.is_file():
@@ -112,6 +117,11 @@ def prepare_holdout_run(
     chosen, dev_args, proceed = recompute_from_dev_out(dev_out)
     if selection.get("dev_args") != dev_args:
         raise SystemExit("selection.dev_args does not match dev_out/run_args.json")
+    assert_prereg_dev_args(dev_args)
+    if dev_args.get("git_dirty") is None:
+        raise SystemExit("dev run_args.git_dirty is null; holdout requires a git checkout")
+    if bool(dev_args.get("git_dirty")):
+        raise SystemExit("dev run_args.git_dirty is true; holdout requires a clean dev commit")
     if selection.get("strategy") != chosen["strategy"] or selection.get("comparison") != chosen["comparison"]:
         raise SystemExit("selection strategy/comparison does not match re-derived choice")
     if bool(selection.get("proceed")) != bool(proceed):
@@ -147,11 +157,14 @@ def prepare_holdout_run(
     selection["proceed"] = True
     selection["prereg_commit"] = prereg
     selection["dev_args"] = dev_args
-    _write_holdout_ledger(
-        ledger,
-        selection_path=selection_path,
-        out_dir=out,
-    )
+    if holdout_resume:
+        _append_resumed_at(ledger)
+    else:
+        _write_holdout_ledger(
+            ledger,
+            selection_path=selection_path,
+            out_dir=out,
+        )
     return sliced, strategies, selection
 
 
@@ -190,31 +203,113 @@ def write_holdout_manifest(
     cli_args: dict[str, Any],
     frame: pd.DataFrame,
     head_commit: str,
+    resume: bool = False,
 ) -> Path:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    selection_bytes = Path(selection_path).read_bytes()
-    payload = {
-        "prereg_commit": selection.get("prereg_commit"),
-        "head": head_commit,
-        "selection_sha256": hashlib.sha256(selection_bytes).hexdigest(),
-        "selection_path": str(selection_path),
-        "flags": cli_args,
-        "data_fingerprint": _frame_fingerprint(frame),
-        "started_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    }
     path = out / "holdout_manifest.json"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    selection_bytes = Path(selection_path).read_bytes()
+    if resume and path.is_file():
+        payload = json.loads(path.read_text())
+        if not isinstance(payload, dict):
+            raise SystemExit(f"holdout_manifest.json must be an object: {path}")
+        resumes = payload.get("resumed_at_utc", [])
+        if isinstance(resumes, str):
+            resumes = [resumes]
+        if not isinstance(resumes, list):
+            resumes = []
+        resumes.append(now)
+        payload["resumed_at_utc"] = resumes
+        payload["head"] = head_commit
+        payload["flags"] = cli_args
+        payload["data_fingerprint"] = _frame_fingerprint(frame)
+    else:
+        payload = {
+            "prereg_commit": selection.get("prereg_commit"),
+            "head": head_commit,
+            "selection_sha256": hashlib.sha256(selection_bytes).hexdigest(),
+            "selection_path": str(selection_path),
+            "flags": cli_args,
+            "data_fingerprint": _frame_fingerprint(frame),
+            "started_at_utc": now,
+        }
     path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
     return path
+
+
+def _assert_holdout_resume(
+    *,
+    ledger: Path,
+    out: Path,
+    selection_path: str | Path,
+    cli_args: dict[str, Any],
+) -> None:
+    if not ledger.is_file():
+        raise SystemExit(f"--holdout-resume requires existing ledger {ledger}")
+    payload = json.loads(ledger.read_text())
+    if not isinstance(payload, dict):
+        raise SystemExit(f"ledger must be a JSON object: {ledger}")
+    ledger_out = Path(str(payload.get("out_dir"))).resolve()
+    if ledger_out != out.resolve():
+        raise SystemExit(
+            f"--holdout-resume out_dir mismatch: ledger has {ledger_out}, got {out.resolve()}"
+        )
+    if payload.get("selection_sha256") != file_sha256(selection_path):
+        raise SystemExit("ledger.selection_sha256 does not match the current selection file")
+    manifest_path = out / "holdout_manifest.json"
+    if not manifest_path.is_file():
+        raise SystemExit(f"--holdout-resume requires {manifest_path}")
+    manifest = json.loads(manifest_path.read_text())
+    if not isinstance(manifest, dict) or "flags" not in manifest:
+        raise SystemExit(f"holdout_manifest.json is missing flags: {manifest_path}")
+    _assert_resume_flags_match(manifest["flags"], cli_args)
+
+
+def _assert_resume_flags_match(stored: dict[str, Any], current: dict[str, Any]) -> None:
+    # Resume flips reuse_checkpoints / holdout_resume; strategies is re-derived from selection;
+    # git fingerprints may refresh on each CLI invocation.
+    ignore = {
+        "reuse_checkpoints",
+        "holdout_resume",
+        "git_head",
+        "git_dirty",
+        "out",
+        "selection",
+        "strategies",
+    }
+    keys = set(stored) | set(current)
+    for key in sorted(keys):
+        if key in ignore:
+            continue
+        if stored.get(key) != current.get(key):
+            raise SystemExit(
+                f"holdout resume flag {key}={current.get(key)!r} does not match "
+                f"manifest {stored.get(key)!r}"
+            )
 
 
 def _write_holdout_ledger(ledger: Path, *, selection_path: str | Path, out_dir: Path) -> None:
     ledger.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "selection_sha256": file_sha256(selection_path),
-        "out_dir": str(out_dir),
+        "out_dir": str(out_dir.resolve()),
         "started_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
+    ledger.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+
+
+def _append_resumed_at(ledger: Path) -> None:
+    payload = json.loads(ledger.read_text())
+    if not isinstance(payload, dict):
+        raise SystemExit(f"ledger must be a JSON object: {ledger}")
+    resumes = payload.get("resumed_at_utc", [])
+    if isinstance(resumes, str):
+        resumes = [resumes]
+    if not isinstance(resumes, list):
+        resumes = []
+    resumes.append(datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    payload["resumed_at_utc"] = resumes
     ledger.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n")
 
 

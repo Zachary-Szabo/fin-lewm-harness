@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -74,12 +75,22 @@ def main(argv: list[str] | None = None) -> None:
         help="Subset of single-asset strategies (default: all three)",
     )
     parser.add_argument("--holdout", action="store_true")
+    parser.add_argument(
+        "--holdout-resume",
+        action="store_true",
+        help="Resume an interrupted holdout into the same --out (requires matching ledger)",
+    )
     parser.add_argument("--selection", default=None, help="phase5_selection.json for --holdout")
     args = parser.parse_args(argv)
     if (args.seq_len - 4) % 4 != 0:
         parser.error("--seq-len must satisfy (seq_len - 4) % 4 == 0 for the default patch size")
+    if args.holdout_resume and not args.holdout:
+        parser.error("--holdout-resume requires --holdout")
     if args.holdout and not args.selection:
         parser.error("--holdout requires --selection")
+    if args.holdout_resume:
+        # Continue the same out dir; reuse checkpoints so partial windows survive.
+        args.reuse_checkpoints = True
     if args.pair is None:
         if args.hedge_mode is not None or args.filter_on is not None:
             parser.error("--hedge-mode and --filter-on require --pair")
@@ -116,6 +127,7 @@ def main(argv: list[str] | None = None) -> None:
             train_months=args.train_months,
             test_months=args.test_months,
             step_months=args.step_months,
+            holdout_resume=bool(args.holdout_resume),
         )
         cli_args["strategies"] = strategies
     else:
@@ -132,6 +144,7 @@ def main(argv: list[str] | None = None) -> None:
             cli_args=cli_args,
             frame=frame,
             head_commit=current_head(_REPO_ROOT),
+            resume=bool(args.holdout_resume),
         )
     config = TrainConfig(
         epochs=args.epochs,
@@ -165,16 +178,22 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _git_meta(repo_root: Path) -> dict:
-    meta = {
-        "git_head": git_head(repo_root),
-        "git_dirty": git_dirty(repo_root),
-        "prereg_commit": None,
-    }
+    """Best-effort git fingerprint. Missing git must not break default crypto runs."""
+
+    null = {"git_head": None, "git_dirty": None, "prereg_commit": None}
     try:
-        meta["prereg_commit"] = resolve_prereg_commit(repo_root)
-    except SystemExit:
-        meta["prereg_commit"] = None
-    return meta
+        meta = {
+            "git_head": git_head(repo_root),
+            "git_dirty": git_dirty(repo_root),
+            "prereg_commit": None,
+        }
+        try:
+            meta["prereg_commit"] = resolve_prereg_commit(repo_root)
+        except SystemExit:
+            meta["prereg_commit"] = None
+        return meta
+    except (SystemExit, OSError, subprocess.SubprocessError):
+        return null
 
 
 def _cli_args_dict(args: argparse.Namespace) -> dict:
@@ -204,6 +223,7 @@ def _cli_args_dict(args: argparse.Namespace) -> dict:
         "session": args.session,
         "strategies": list(args.strategies) if args.strategies is not None else None,
         "holdout": bool(args.holdout),
+        "holdout_resume": bool(getattr(args, "holdout_resume", False)),
         "selection": args.selection,
     }
 

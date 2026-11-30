@@ -74,6 +74,17 @@ or `prereg/` since that commit.
 - Always report N, the sign count, the per-window deltas, the 1 bp and 0 bp
   Sharpes of both arms, and the raw none Sharpe.
 
+## Guard scope
+
+The holdout guard stops accidental peeks and mismatched reruns. It does not
+stop deliberate tampering (for example deleting `SOURCE.json`, rewriting the
+paired CSV and re-selecting, editing `run_args.json` git fields, deleting or
+copying the ledger / `dev_out`, or forging `SOURCE.json`). The integrity
+record is the git history, `holdout_manifest.json`, `HOLDOUT_STARTED.json`,
+and the README pre-registration hash. Report any of those actions as a
+deviation. An interrupted holdout may resume the same `--out` with
+`--holdout-resume`; starting fresh after deleting the ledger is a deviation.
+
 ## Outcome
 
 Whatever happens, the LeWM project ends here and the next project is the Kalshi

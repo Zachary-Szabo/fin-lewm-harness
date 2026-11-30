@@ -294,6 +294,12 @@ Full text, selection rule, pass bar, and prediction answers: [`prereg/phase5_qqq
 - Overnight/weekend gaps sit in the first bar of each day. That is intentional.
 - Primary cost is **1 bp** per unit `|Δposition|`. **0 bp** is a gross diagnostic only (no commission, spread, slippage, or funding in the model) and is never used for selection.
 
+### Guard scope
+
+The holdout guard stops accidental peeks (2025 bars in a dev run) and mismatched reruns (hand-edited selection, wrong flags, dirty tree, second start into a new `--out`). It does **not** stop deliberate tampering. Confirmed bypasses that leave a fingerprint elsewhere include: deleting `SOURCE.json` then scoring 2025 under the default session; editing `overlay_ablation_paired.csv` and re-running `phase5_select.py` (or rewriting the sha in the selection file); editing `run_args.json` git fields; deleting `HOLDOUT_STARTED.json` or copying the whole `dev_out` and selecting again; forging `SOURCE.json` on another symbol. The integrity record is the git history, `holdout_manifest.json`, the ledger, and the README pre-registration hash. Report any of those actions as a deviation.
+
+If cell 4 is interrupted mid-run, resume the **same** `--out` with `--holdout-resume` (and the same selection). That appends `resumed_at_utc` to the ledger and manifest and continues with `--reuse-checkpoints`. Resuming a different out dir or an edited selection is refused.
+
 ### Results placeholder
 
 | stage | strategy | comparison | N | mean ΔSharpe | 95% CI | signs | decision |
@@ -344,6 +350,8 @@ If it prints `STOP`, do not run cell 4. Save Version after this cell so `phase5_
 
 **Cell 4 — 2025 holdout (once, only on PROCEED)**
 
+If the Kaggle session was restarted, `/kaggle/working/wf_qqq_30m_dev` (from the saved version) and `data/alpaca/QQQ/30m` (re-run cell 1) must both exist before cell 4. The holdout reads `dev_out` and the dev `SOURCE.json`.
+
 Re-download 2024-07..2025-12 in one call (`adjustment=all` as-of) into a separate holdout cache so training and test months share one dividend adjustment date.
 
 ```text
@@ -352,4 +360,4 @@ Re-download 2024-07..2025-12 in one call (`adjustment=all` as-of) into a separat
 !cat /kaggle/working/wf_qqq_30m_holdout/summary.txt /kaggle/working/wf_qqq_30m_holdout/holdout_manifest.json
 ```
 
-Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`. A second holdout attempt is refused by `HOLDOUT_STARTED.json` under the dev out; deleting that ledger by hand leaves a visible trace.
+Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`. A second holdout into a **new** `--out` is refused by `HOLDOUT_STARTED.json`. If cell 4 dies mid-run, resume with the same flags plus `--holdout-resume` (same `--out` and selection); that appends `resumed_at_utc` and continues. Deleting the ledger by hand to start over is a visible deviation.

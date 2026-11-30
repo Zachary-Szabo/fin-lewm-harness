@@ -22,6 +22,7 @@ from lewm_harness.engine.holdout import (
     assert_session_matches_frame,
     prepare_holdout_run,
     slice_holdout_frame,
+    write_holdout_manifest,
 )
 from lewm_harness.engine.monthly_walk import (
     PairSpec,
@@ -646,7 +647,7 @@ def _holdout_frame() -> pd.DataFrame:
     return pd.DataFrame({"ts": stamps, "close": np.ones(len(stamps)), "ret": np.zeros(len(stamps))})
 
 
-def _cli_from_dev(dev_args: dict, data: str) -> dict:
+def _cli_from_dev(dev_args: dict, data: str, *, out: str = "/tmp/holdout") -> dict:
     return {
         **{k: dev_args[k] for k in (
             "interval",
@@ -666,8 +667,9 @@ def _cli_from_dev(dev_args: dict, data: str) -> dict:
             "pred_hop",
         )},
         "data": data,
-        "out": "/tmp/holdout",
+        "out": out,
         "holdout": True,
+        "holdout_resume": False,
         "selection": "sel.json",
         "reuse_checkpoints": False,
         "strategies": None,
@@ -887,4 +889,189 @@ def test_holdout_refuses_different_symbol(tmp_path: Path) -> None:
             train_months=6,
             test_months=1,
             step_months=1,
+        )
+
+
+def test_crypto_run_without_git_writes_null_git_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+
+    frame = ensure_spread(_single_frame(4))
+    data = tmp_path / "bars.parquet"
+    frame.to_parquet(data, index=False)
+    out = tmp_path / "out"
+
+    def _no_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr("lewm_harness.engine.phase5.subprocess.run", _no_git)
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_walk_forward.py"
+    spec = importlib.util.spec_from_file_location("run_walk_forward_phase5", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "_REPO_ROOT", tmp_path)
+    mod.main(
+        [
+            "--data",
+            str(data),
+            "--interval",
+            "5m",
+            "--seeds",
+            "0",
+            "--train-months",
+            "2",
+            "--test-months",
+            "1",
+            "--step-months",
+            "1",
+            "--epochs",
+            "1",
+            "--patience",
+            "1",
+            "--seq-len",
+            "8",
+            "--device",
+            "cpu",
+            "--out",
+            str(out),
+        ]
+    )
+    run_args = json.loads((out / "run_args.json").read_text())
+    assert run_args["git_head"] is None
+    assert run_args["git_dirty"] is None
+    assert run_args["prereg_commit"] is None
+    assert (out / "windows.csv").is_file()
+
+
+def test_select_refuses_null_git_dirty(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    prereg = _git(repo, "rev-parse", "HEAD")
+    data = tmp_path / "data" / "QQQ" / "30m"
+    _write_source(data)
+    dev_out = _write_dev_out(tmp_path / "dev", data=str(data), prereg=prereg, ci_low=0.05)
+    run_args = json.loads((dev_out / "run_args.json").read_text())
+    run_args["git_dirty"] = None
+    (dev_out / "run_args.json").write_text(json.dumps(run_args, sort_keys=True, indent=2) + "\n")
+    with pytest.raises(SystemExit, match="git checkout"):
+        build_selection(dev_out, repo_root=repo)
+
+
+def _start_holdout_with_manifest(
+    tmp_path: Path,
+) -> tuple[Path, Path, Path, dict, dict, Path, pd.DataFrame]:
+    repo = _init_repo(tmp_path)
+    prereg = _git(repo, "rev-parse", "HEAD")
+    data = tmp_path / "data" / "QQQ" / "30m"
+    _write_source(data)
+    holdout_data = tmp_path / "holdout_data" / "QQQ" / "30m"
+    _write_source(holdout_data)
+    dev_out = _write_dev_out(tmp_path / "dev", data=str(data), prereg=prereg, ci_low=0.05)
+    selection = _selection_from_dev(dev_out, repo)
+    selection_path = tmp_path / "selection.json"
+    selection_path.write_text(json.dumps(selection))
+    out = tmp_path / "out1"
+    frame = _holdout_frame()
+    cli = _cli_from_dev(selection["dev_args"], str(holdout_data), out=str(out))
+    sliced, strategies, selection = prepare_holdout_run(
+        frame=frame,
+        selection_path=selection_path,
+        out_dir=out,
+        reuse_checkpoints=False,
+        strategies=None,
+        cli_args=cli,
+        repo_root=repo,
+        train_months=6,
+        test_months=1,
+        step_months=1,
+    )
+    cli_written = dict(cli, strategies=strategies)
+    write_holdout_manifest(
+        out,
+        selection_path=selection_path,
+        selection=selection,
+        cli_args=cli_written,
+        frame=sliced,
+        head_commit=prereg,
+    )
+    (out / "windows.csv").write_text("window,seed\n0,0\n")
+    return repo, selection_path, out, selection, cli_written, holdout_data, sliced
+
+
+def test_holdout_resume_matching_allowed(tmp_path: Path) -> None:
+    repo, selection_path, out, selection, cli, holdout_data, sliced = _start_holdout_with_manifest(
+        tmp_path
+    )
+    resume_cli = dict(cli, holdout_resume=True, reuse_checkpoints=True)
+    prepare_holdout_run(
+        frame=_holdout_frame(),
+        selection_path=selection_path,
+        out_dir=out,
+        reuse_checkpoints=True,
+        strategies=None,
+        cli_args=resume_cli,
+        repo_root=repo,
+        train_months=6,
+        test_months=1,
+        step_months=1,
+        holdout_resume=True,
+    )
+    ledger = json.loads((Path(selection["dev_out"]) / "HOLDOUT_STARTED.json").read_text())
+    assert ledger["resumed_at_utc"]
+    write_holdout_manifest(
+        out,
+        selection_path=selection_path,
+        selection=selection,
+        cli_args=resume_cli,
+        frame=sliced,
+        head_commit=_git(repo, "rev-parse", "HEAD"),
+        resume=True,
+    )
+    manifest = json.loads((out / "holdout_manifest.json").read_text())
+    assert manifest["resumed_at_utc"]
+
+
+def test_holdout_resume_different_out_refused(tmp_path: Path) -> None:
+    repo, selection_path, out, selection, cli, holdout_data, _ = _start_holdout_with_manifest(
+        tmp_path
+    )
+    other = tmp_path / "out2"
+    resume_cli = dict(cli, holdout_resume=True, reuse_checkpoints=True, out=str(other))
+    with pytest.raises(SystemExit, match="out_dir mismatch"):
+        prepare_holdout_run(
+            frame=_holdout_frame(),
+            selection_path=selection_path,
+            out_dir=other,
+            reuse_checkpoints=True,
+            strategies=None,
+            cli_args=resume_cli,
+            repo_root=repo,
+            train_months=6,
+            test_months=1,
+            step_months=1,
+            holdout_resume=True,
+        )
+
+
+def test_holdout_resume_edited_selection_refused(tmp_path: Path) -> None:
+    repo, selection_path, out, selection, cli, holdout_data, _ = _start_holdout_with_manifest(
+        tmp_path
+    )
+    edited = dict(selection, note="tamper")
+    selection_path.write_text(json.dumps(edited))
+    resume_cli = dict(cli, holdout_resume=True, reuse_checkpoints=True)
+    with pytest.raises(SystemExit, match="selection_sha256"):
+        prepare_holdout_run(
+            frame=_holdout_frame(),
+            selection_path=selection_path,
+            out_dir=out,
+            reuse_checkpoints=True,
+            strategies=None,
+            cli_args=resume_cli,
+            repo_root=repo,
+            train_months=6,
+            test_months=1,
+            step_months=1,
+            holdout_resume=True,
         )

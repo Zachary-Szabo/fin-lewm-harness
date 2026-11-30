@@ -179,6 +179,8 @@ def build_selection(dev_out: str | Path, *, repo_root: Path) -> dict[str, Any]:
             "STOP: pre-registration was edited after the dev run "
             f"(run_args.prereg_commit={dev_args['prereg_commit']}, git={current})"
         )
+    if dev_args.get("git_dirty") is None:
+        raise SystemExit("STOP: dev run was not in a git checkout (git_dirty is null)")
     if bool(dev_args.get("git_dirty")):
         raise SystemExit(
             "STOP: dev run_args.git_dirty is true; holdout requires a clean dev commit"
@@ -186,9 +188,6 @@ def build_selection(dev_out: str | Path, *, repo_root: Path) -> dict[str, Any]:
     table = candidate_table(pd.read_csv(paired_path))
     chosen = select_candidate(table)
     proceed = decide_proceed(chosen)
-    if int(chosen["n_windows"]) != PREREG_N_WINDOWS:
-        # Still write selection with proceed=false, but surface the reason on STOP.
-        pass
     return {
         "strategy": chosen["strategy"],
         "comparison": chosen["comparison"],
