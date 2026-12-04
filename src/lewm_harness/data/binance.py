@@ -89,6 +89,22 @@ def periods_per_year(interval: str) -> float:
     return 365.0 * 24.0 * 60.0 / minutes
 
 
+def equity_rth_periods_per_year(interval: str) -> float:
+    """Bar count in a 252-day US equity regular session.
+
+    A session is 390 minutes (9:30–16:00 ET). 30-minute bars are
+    ``252 * 13 = 3276``. Daily bars are ``252``.
+    """
+
+    if interval not in _INTERVAL_MINUTES:
+        known = ", ".join(sorted(_INTERVAL_MINUTES))
+        raise ValueError(f"unsupported interval {interval!r}; expected one of {known}")
+    if interval == "1d":
+        return 252.0
+    minutes = _INTERVAL_MINUTES[interval]
+    return 252.0 * 390.0 / float(minutes)
+
+
 def kline_zip_url(symbol: str, interval: str, year: int, month: int) -> str:
     """Public archive URL for one monthly USDⓈ-M kline zip."""
 
@@ -179,6 +195,19 @@ def load_ohlcv_parquet(path: str | Path, interval: str | None = None) -> pd.Data
     if interval is not None and interval in _INTERVAL_MINUTES:
         frame.attrs["periods_per_year"] = periods_per_year(interval)
         frame.attrs["interval"] = interval
+    meta_root = root if root.is_dir() else root.parent
+    source_path = meta_root / "SOURCE.json"
+    if source_path.is_file():
+        import json
+
+        meta = json.loads(source_path.read_text())
+        if isinstance(meta, dict):
+            if "source" in meta:
+                frame.attrs["source"] = meta["source"]
+            if "session" in meta:
+                frame.attrs["session"] = meta["session"]
+            if "symbol" in meta:
+                frame.attrs["symbol"] = meta["symbol"]
     return frame
 
 
