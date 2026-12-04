@@ -92,14 +92,20 @@ perps Strategy Factory.
 
 ## Prediction answers (before any run)
 
-To be filled in by Zach before the dev run; commit, then run cell 1.
+Written by Zach, 2026-12-04, before any Phase 5 dev or holdout run.
 
-1. Which strategy will have the higher raw (`none`) Sharpe on QQQ 2022–24:
-   mean reversion or momentum?
-2. Will `lewm_surprise - identity_surprise` be positive for either strategy on
-   dev? Give a guess and a rough size.
-3. Will any of the 4 dev candidates have a CI lower bound > 0? If not, the
-   project ends at dev. Are you OK with that outcome?
-4. If the dev gate passes, what holdout delta would you call "real"?
-5. Why does choosing 30-minute bars instead of daily bars matter more for
-   LeWM than for the Identity filter?
+1. Mean reversion will have the higher raw (`none`) Sharpe on QQQ 2022–24,
+   but I expect both strategies to lose money at 1 bp (raw Sharpe < 0).
+2. Yes, I expect `lewm_surprise - identity_surprise` to be slightly positive,
+   roughly +0.1 to +0.3 Sharpe, mostly for mean reversion. I think most of the
+   gain comes from trading less (smaller position changes, so lower fees),
+   not from LeWM predicting returns better.
+3. Probably not. I expect the CIs to cover 0 for all 4 candidates, so the
+   project likely ends at dev. I'm OK with that outcome; a clean,
+   pre-registered negative result is still a valid result.
+4. A holdout mean delta of at least +0.3 Sharpe with the 95% CI excluding 0
+   (N = 12). A positive mean with a CI that covers 0 is not "real".
+5. LeWM is a learned model, so it needs many training samples. 30-minute bars
+   give ~13x more samples per 6-month window than daily bars (~1,600 vs ~125).
+   Identity has no parameters to fit, so bar count doesn't change how well it
+   works, only how many trades it makes.
