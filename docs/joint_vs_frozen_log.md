@@ -12,7 +12,7 @@
 - [x] Step 2: data guard
 - [x] Step 3: augmentations
 - [x] Step 4: two-stage frozen training
-- [ ] Step 5: direction probes and variant A wrapper
+- [x] Step 5: direction probes and variant A wrapper
 - [ ] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
 - [ ] Step 7: synthetic smoke and readiness check
 - [ ] Step 8: after Zach's Kaggle run (not in this task)
@@ -107,6 +107,25 @@ python3 -m pytest -q
 
 Pytest: `127 passed in 39.14s`
 
-Commit: recorded after this step's commit (see Step 5 entry).
+Commit: `5171eafcf5c509e77df2ff99fe8b10158e9393af`
 
-Next: Step 5 — direction and return probes.
+## Step 5: direction and return probes
+
+What was done:
+- Added `src/lewm_harness/world_model/direction_probes.py` with `probe_windows`, `next_window_return`, and `evaluate_probes`.
+- Reimplemented Gate 1 windowing and pipelines in the new file. Did not import private helpers from `probes.py` in library code.
+- `evaluate_probes` calls `evaluate_gate1` and requires vol R² and regime AUC to match within 1e-9.
+- Exact-zero next-window returns are dropped from the direction probe only.
+- Tests cover label alignment, rows after the label window, train-only fit, Gate 1 match, and zero-return drops. All training used synthetic frames.
+
+Commands:
+```
+python3 -m pytest -q tests/test_joint_vs_frozen.py
+python3 -m pytest -q
+```
+
+Pytest: `131 passed in 39.61s`
+
+Commit: recorded after this step's commit (see Step 6 entry).
+
+Next: Step 6 — comparison runner, bootstrap, CLI, and Kaggle notes.

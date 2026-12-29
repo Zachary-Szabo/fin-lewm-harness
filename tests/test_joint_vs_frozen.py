@@ -12,11 +12,17 @@ from lewm_harness.data.binance import load_ohlcv_parquet
 from lewm_harness.filters.lewm import LeWMFilter
 from lewm_harness.world_model.augment import time_warp, warp_source_positions
 from lewm_harness.world_model.features import prepare_feature_matrix
+from lewm_harness.world_model.direction_probes import (
+    evaluate_probes,
+    next_window_return,
+    probe_windows,
+)
 from lewm_harness.world_model.frozen_train import (
     run_frozen_training,
     train_stage1,
     train_stage2,
 )
+from lewm_harness.world_model.probes import evaluate_gate1
 from lewm_harness.world_model.jvf_guard import (
     GuardError,
     assert_allowed_frame,
@@ -315,3 +321,125 @@ def test_frozen_checkpoint_loads_with_filter(tmp_path: Path) -> None:
     assert (tmp_path / "B" / "stage1_encoder.pt").is_file()
     assert (tmp_path / "B" / "stage1_history.csv").is_file()
     assert (tmp_path / "B" / "stage2_history.csv").is_file()
+
+
+def test_probe_labels_use_only_the_next_window() -> None:
+    raw = np.zeros((80, 5), dtype=np.float64)
+    raw[:, 0] = np.linspace(-0.02, 0.03, 80)
+    seq_len = 16
+    starts = np.array([0, 5, 10], dtype=np.int64)
+    returns = next_window_return(raw, starts, seq_len)
+    for index, start in enumerate(starts):
+        expected = float(raw[int(start) + seq_len : int(start) + 2 * seq_len, 0].sum())
+        assert returns[index] == pytest.approx(expected)
+        # Context rows are not part of the label.
+        context_sum = float(raw[int(start) : int(start) + seq_len, 0].sum())
+        assert returns[index] != pytest.approx(context_sum)
+
+
+def test_changing_rows_after_label_window_does_not_change_label() -> None:
+    raw = np.random.default_rng(0).normal(size=(80, 5))
+    seq_len = 16
+    starts = np.array([3], dtype=np.int64)
+    before = next_window_return(raw, starts, seq_len)
+    perturbed = raw.copy()
+    perturbed[3 + 2 * seq_len :, 0] = 9.0
+    after = next_window_return(perturbed, starts, seq_len)
+    np.testing.assert_allclose(before, after, atol=0.0, rtol=0.0)
+
+
+def test_probe_fit_ignores_the_test_tail(tmp_path: Path) -> None:
+    config = _cpu_config(epochs=1, n_steps=320, seed=4)
+    frame = synthetic_frame(config.n_steps, config.seed)
+    result = run_frozen_training(config, frame, tmp_path / "probe", resolve_device("cpu"), False)
+    prepared = prepare_feature_matrix(frame, result.split.train_limit, config.vol_window)
+    scaled = np.asarray(prepared["scaled"], dtype=np.float64)
+    raw = np.asarray(prepared["raw"], dtype=np.float64)
+    device = resolve_device("cpu")
+    first = evaluate_probes(
+        result.model,
+        scaled,
+        raw,
+        result.split.train_limit,
+        config.seq_len,
+        device,
+        result.split.test_start,
+        result.split.n_rows,
+    )
+    raw_tail = raw.copy()
+    scaled_tail = scaled.copy()
+    raw_tail[result.split.test_start :] = 3.0
+    scaled_tail[result.split.test_start :] = 3.0
+    # Refit uses train windows only. Changing the test tail can change test
+    # scores, but the train-window count and the Gate 1 match still hold.
+    second = evaluate_probes(
+        result.model,
+        scaled_tail,
+        raw_tail,
+        result.split.train_limit,
+        config.seq_len,
+        device,
+        result.split.test_start,
+        result.split.n_rows,
+    )
+    assert first.n_train == second.n_train
+    train_starts, _ = probe_windows(
+        result.split.train_limit, result.split.test_start, result.split.n_rows, config.seq_len
+    )
+    assert int(train_starts.max()) + 2 * config.seq_len <= result.split.train_limit
+    # Train labels come from rows before train_limit, so they are unchanged.
+    np.testing.assert_allclose(
+        next_window_return(raw, train_starts, config.seq_len),
+        next_window_return(raw_tail, train_starts, config.seq_len),
+        atol=0.0,
+        rtol=0.0,
+    )
+
+
+def test_probes_match_gate1_and_drop_zero_returns_only_for_direction(tmp_path: Path) -> None:
+    config = _cpu_config(epochs=1, n_steps=320, seed=5)
+    frame = synthetic_frame(config.n_steps, config.seed)
+    result = run_frozen_training(config, frame, tmp_path / "gate", resolve_device("cpu"), False)
+    prepared = prepare_feature_matrix(frame, result.split.train_limit, config.vol_window)
+    scaled = np.asarray(prepared["scaled"], dtype=np.float64)
+    raw = np.asarray(prepared["raw"], dtype=np.float64)
+    # Force one exact-zero next-window return on the test tail.
+    test_starts, = (probe_windows(
+        result.split.train_limit, result.split.test_start, result.split.n_rows, config.seq_len
+    )[1],)
+    zero_start = int(test_starts[0])
+    raw = raw.copy()
+    raw[zero_start + config.seq_len : zero_start + 2 * config.seq_len, 0] = 0.0
+    device = resolve_device("cpu")
+    report = evaluate_probes(
+        result.model,
+        scaled,
+        raw,
+        result.split.train_limit,
+        config.seq_len,
+        device,
+        result.split.test_start,
+        result.split.n_rows,
+    )
+    gate1 = evaluate_gate1(
+        result.model,
+        scaled,
+        raw,
+        result.split.train_limit,
+        config.seq_len,
+        device,
+        eval_start=result.split.test_start,
+        eval_end=result.split.n_rows,
+    )
+    if np.isnan(gate1.vol_r2):
+        assert np.isnan(report.vol_r2)
+    else:
+        assert report.vol_r2 == pytest.approx(gate1.vol_r2, abs=1e-9)
+    if np.isnan(gate1.regime_auc):
+        assert np.isnan(report.regime_auc)
+    else:
+        assert report.regime_auc == pytest.approx(gate1.regime_auc, abs=1e-9)
+    assert report.n_test == gate1.n_test
+    assert report.n_direction_dropped_test >= 1
+    assert report.n_direction_test == report.n_test - report.n_direction_dropped_test
+    assert np.isfinite(report.return_r2)
