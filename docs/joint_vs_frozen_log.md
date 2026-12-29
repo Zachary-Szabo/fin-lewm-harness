@@ -9,7 +9,7 @@
 
 - [x] Step 0: branch and log
 - [x] Step 1: preregistration addendum
-- [ ] Step 2: data guard
+- [x] Step 2: data guard
 - [ ] Step 3: augmentations
 - [ ] Step 4: two-stage frozen training
 - [ ] Step 5: direction probes and variant A wrapper
@@ -51,6 +51,24 @@ python3 -m pytest -q
 
 Pytest: `109 passed in 38.34s`
 
-Commit: recorded after this step's commit (see Step 2 entry).
+Commit: `75d52e5b80b156f47afc6dcd5207c50364863e24`
 
-Next: Step 2 — data guard. Code steps 2–6 may continue on synthetic data only. Real BTC runs wait until Zach fills in and commits his predictions.
+## Step 2: data guard
+
+What was done:
+- Added `src/lewm_harness/world_model/jvf_guard.py` with `check_month_files`, `load_months`, and `assert_allowed_frame`.
+- Added guard tests in `tests/test_joint_vs_frozen.py`. Tests use synthetic monthly parquet only. A dummy file named `BTCUSDT-5m-2025-01.parquet` is listed by name and never opened.
+- Did not call `load_ohlcv_parquet` on a directory from the guard. Did not edit `binance.py`. Did not download or load real BTC data, so cached monthly column names were not observed on disk. `load_months` prints those names when a real run happens.
+- Deviation: if the given directory has no `*.parquet` files of its own, the guard lists nested `*.parquet` files by name so `--data` can be the download root (`.../BTCUSDT/5m` still works). Files outside `[start, end]` are still never opened.
+
+Commands:
+```
+python3 -m pytest -q tests/test_joint_vs_frozen.py
+python3 -m pytest -q
+```
+
+Pytest: `118 passed in 39.76s`
+
+Commit: recorded after this step's commit (see Step 3 entry).
+
+Next: Step 3 — monotone time-warp augmentation.
