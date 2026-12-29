@@ -9,12 +9,27 @@ import pandas as pd
 import pytest
 
 from lewm_harness.data.binance import load_ohlcv_parquet
+from lewm_harness.filters.lewm import LeWMFilter
 from lewm_harness.world_model.augment import time_warp, warp_source_positions
+from lewm_harness.world_model.features import prepare_feature_matrix
+from lewm_harness.world_model.frozen_train import (
+    run_frozen_training,
+    train_stage1,
+    train_stage2,
+)
 from lewm_harness.world_model.jvf_guard import (
     GuardError,
     assert_allowed_frame,
     check_month_files,
     load_months,
+)
+from lewm_harness.world_model.train import (
+    TrainConfig,
+    jepa_starts,
+    load_checkpoint,
+    make_time_split,
+    resolve_device,
+    synthetic_frame,
 )
 
 
@@ -188,3 +203,115 @@ def test_time_warp_stays_inside_channel_min_max() -> None:
             high = windows[row, :, channel].max()
             assert np.all(warped[row, :, channel] >= low - 1e-12)
             assert np.all(warped[row, :, channel] <= high + 1e-12)
+
+
+def _cpu_config(**kwargs) -> TrainConfig:
+    values = dict(epochs=1, n_steps=320, seed=0, patience=5, pred_hop=1)
+    values.update(kwargs)
+    return TrainConfig(**values)
+
+
+def test_stage1_windows_never_reach_validation() -> None:
+    config = _cpu_config()
+    frame = synthetic_frame(config.n_steps, config.seed)
+    split = make_time_split(
+        len(frame), config.seq_len, config.pred_hop, config.train_frac, config.val_frac
+    )
+    train_starts = jepa_starts(0, split.train_limit, config.seq_len, config.pred_hop)
+    val_starts = jepa_starts(split.val_start, split.test_start, config.seq_len, config.pred_hop)
+    last_train_target = int(train_starts.max()) + config.seq_len + config.pred_hop
+    assert last_train_target <= split.train_limit
+    assert split.train_limit + split.embargo == split.val_start
+    assert int(val_starts.min()) >= split.val_start
+    assert int(train_starts.max()) + config.seq_len <= split.train_limit
+
+
+def test_frozen_stage2_keeps_stage1_encoder(tmp_path: Path) -> None:
+    import torch
+
+    config = _cpu_config(epochs=1, n_steps=320, seed=1)
+    frame = synthetic_frame(config.n_steps, config.seed)
+    split = make_time_split(
+        len(frame), config.seq_len, config.pred_hop, config.train_frac, config.val_frac
+    )
+    prepared = prepare_feature_matrix(frame, split.train_limit, config.vol_window)
+    scaled = np.asarray(prepared["scaled"], dtype=np.float64)
+    raw = np.asarray(prepared["raw"], dtype=np.float64)
+    device = resolve_device("cpu")
+    encoder, _history, _best, _steps = train_stage1(
+        config, scaled, split, device, False, config.seed, raw=raw
+    )
+    stage1_state = {key: value.detach().cpu().clone() for key, value in encoder.state_dict().items()}
+    model, _stage2_history, _stage2_best, _stage2_steps = train_stage2(
+        config, encoder, scaled, split, device, False, config.seed, raw=raw
+    )
+    for key, value in stage1_state.items():
+        torch.testing.assert_close(model.encoder.state_dict()[key].cpu(), value, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(model.target_encoder.state_dict()[key].cpu(), value, atol=0.0, rtol=0.0)
+    assert all(not parameter.requires_grad for parameter in model.encoder.parameters())
+    assert all(not parameter.requires_grad for parameter in model.target_encoder.parameters())
+    predictor_before = {
+        key: value.detach().cpu().clone() for key, value in model.predictor.state_dict().items()
+    }
+    windows = torch.as_tensor(scaled[: config.seq_len][None, ...], dtype=torch.float32)
+    nxt = torch.as_tensor(scaled[1 : 1 + config.seq_len][None, ...], dtype=torch.float32)
+    batch = torch.cat([windows, windows], dim=0)
+    batch_next = torch.cat([nxt, nxt], dim=0)
+    model.predictor.train()
+    model.encoder.eval()
+    model.target_encoder.eval()
+    optimizer = torch.optim.AdamW(model.predictor.parameters(), lr=config.lr)
+    optimizer.zero_grad(set_to_none=True)
+    loss, _parts = model.forward_loss(batch, batch_next)
+    loss.backward()
+    assert all(parameter.grad is None for parameter in model.encoder.parameters())
+    assert all(parameter.grad is None for parameter in model.target_encoder.parameters())
+    optimizer.step()
+    for key, value in stage1_state.items():
+        torch.testing.assert_close(model.encoder.state_dict()[key].cpu(), value, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(model.target_encoder.state_dict()[key].cpu(), value, atol=0.0, rtol=0.0)
+    changed = False
+    for key, value in model.predictor.state_dict().items():
+        if not torch.equal(value.cpu(), predictor_before[key]):
+            changed = True
+    assert changed
+
+
+def test_changing_test_tail_does_not_change_frozen_weights(tmp_path: Path) -> None:
+    import torch
+
+    config = _cpu_config(epochs=1, n_steps=320, seed=2)
+    frame = synthetic_frame(config.n_steps, config.seed)
+    device = resolve_device("cpu")
+    first = run_frozen_training(config, frame, tmp_path / "a", device, False)
+    perturbed = frame.copy(deep=True)
+    tail = first.split.test_start
+    perturbed.loc[tail:, "close"] = perturbed.loc[tail:, "close"] * 1.7
+    perturbed.loc[tail:, "ret"] = 0.05
+    second = run_frozen_training(config, perturbed, tmp_path / "b", device, False)
+    assert first.stage1_best_epoch == second.stage1_best_epoch
+    assert first.stage2_best_epoch == second.stage2_best_epoch
+    for key, value in first.model.state_dict().items():
+        torch.testing.assert_close(value.cpu(), second.model.state_dict()[key].cpu(), atol=0.0, rtol=0.0)
+
+
+def test_frozen_checkpoint_loads_with_filter(tmp_path: Path) -> None:
+    config = _cpu_config(epochs=1, n_steps=320, seed=3)
+    frame = synthetic_frame(config.n_steps, config.seed)
+    result = run_frozen_training(config, frame, tmp_path / "B", resolve_device("cpu"), False)
+    model, blob = load_checkpoint(result.checkpoint_path)
+    assert blob["version"] == 2
+    assert "vol_head" in blob and "regime_head" in blob
+    filt = LeWMFilter(result.checkpoint_path)
+    filt.fit(frame.iloc[: result.split.train_limit])
+    from lewm_harness.engine.bars import make_bar
+
+    state = None
+    for index in range(result.split.train_limit):
+        state = filt.update(make_bar(frame, index))
+    assert state is not None
+    assert np.isfinite(state.surprise)
+    assert model.encode is not None
+    assert (tmp_path / "B" / "stage1_encoder.pt").is_file()
+    assert (tmp_path / "B" / "stage1_history.csv").is_file()
+    assert (tmp_path / "B" / "stage2_history.csv").is_file()

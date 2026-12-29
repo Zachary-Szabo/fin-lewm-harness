@@ -11,7 +11,7 @@
 - [x] Step 1: preregistration addendum
 - [x] Step 2: data guard
 - [x] Step 3: augmentations
-- [ ] Step 4: two-stage frozen training
+- [x] Step 4: two-stage frozen training
 - [ ] Step 5: direction probes and variant A wrapper
 - [ ] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
 - [ ] Step 7: synthetic smoke and readiness check
@@ -87,6 +87,26 @@ python3 -m pytest -q
 
 Pytest: `123 passed in 38.74s`
 
-Commit: recorded after this step's commit (see Step 4 entry).
+Commit: `f8f605e52bf9c6da59f24086eb502805a822dca9`
 
-Next: Step 4 — two-stage frozen encoder training.
+## Step 4: two-stage frozen encoder training
+
+What was done:
+- Added `src/lewm_harness/world_model/frozen_train.py` with `stage1_loss`, `train_stage1`, `train_stage2`, and `run_frozen_training`.
+- Stage 1 uses the same encoder architecture, windows, batch size, lr, AdamW, max epochs, and patience as joint training. Checkpoint choice is lowest validation stage-1 loss (tie: earlier epoch). Validation vol R² is a diagnostic only. Validation warps are fixed from the run seed.
+- Stage 2 copies the chosen encoder into `encoder` and `target_encoder`, freezes both, keeps them in `eval()`, trains only the predictor, and does not call `update_target()`.
+- `run_frozen_training` uses the same split and features as `run_training`, fits Gate 1 heads with `evaluate_gate1`, and saves a version-2 checkpoint.
+- Tests cover frozen weights, `requires_grad` / `.grad`, predictor-only updates, split isolation, test-tail independence, and `load_checkpoint` / `LeWMFilter`.
+- Training in tests used synthetic Markov frames only.
+
+Commands:
+```
+python3 -m pytest -q tests/test_joint_vs_frozen.py
+python3 -m pytest -q
+```
+
+Pytest: `127 passed in 39.14s`
+
+Commit: recorded after this step's commit (see Step 5 entry).
+
+Next: Step 5 — direction and return probes.
