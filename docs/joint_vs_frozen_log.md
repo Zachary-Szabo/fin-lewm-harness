@@ -14,7 +14,7 @@
 - [x] Step 4: two-stage frozen training
 - [x] Step 5: direction probes and variant A wrapper
 - [x] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
-- [ ] Step 7: synthetic smoke and readiness check
+- [x] Step 7: synthetic smoke and readiness check
 - [ ] Step 8: after Zach's Kaggle run (not in this task)
 
 ## Step 0: branch and log
@@ -145,6 +145,53 @@ python3 -m pytest -q
 
 Pytest: `134 passed in 51.18s`
 
-Commit: recorded after this step's commit (see Step 7 entry).
+Commit: `b17e9428c3215764fd1aa00dde1639bd789ca35f`
 
-Next: Step 7 — synthetic smoke and readiness check. Stop after Step 7.
+## Step 7: synthetic smoke and readiness check
+
+What was done:
+- Ran the synthetic CPU smoke command below. `--n-steps 600` was long enough for the split and for a block length of 32 (149 test windows).
+- Confirmed outputs: `per_seed.csv`, `summary.csv`, `contrasts.csv`, `summary.txt`, `run_args.json`, per-window prediction files, and `A_seed*` / `B_seed*` directories.
+- `git diff main --stat` shows only new files. `prereg/phase5_qqq.md` is untouched. No existing source, test, prereg, or results file was modified.
+- Zach's prediction lines in `prereg/joint_vs_frozen.md` are still blank.
+- Stopped here. No real BTC data was loaded. Step 8 was not started.
+
+Commands:
+```
+python3 scripts/run_joint_vs_frozen.py --synthetic-smoke --device cpu --epochs 2 --n-steps 600 --seeds 0 1 --out /tmp/jvf_smoke
+git diff main --stat
+python3 -m pytest -q
+```
+
+Smoke timing: `elapsed_sec=52.30`
+
+Smoke output (synthetic plumbing only; not a test of the paper's claim):
+```
+seed 0 Gate 1 sanity: A vol_r2=-0.2221 (README 0.447) regime_auc=0.4276 (README 0.859) best_epoch=1 (README 1)
+seed=0 A vol_r2=-0.2221 dir_auc=0.4946 B vol_r2=-0.2432 dir_auc=0.5049
+seed=1 A vol_r2=-0.2359 dir_auc=0.5049 B vol_r2=-0.2689 dir_auc=0.5218
+decision=partly consistent
+```
+
+The README Gate 1 numbers are from real BTCUSDT 5m 2024. The synthetic mismatch is expected.
+
+Pytest: `134 passed in 51.90s`
+
+Commit: recorded after this step's commit in the agent report.
+
+## Run results
+
+out=/tmp/jvf_smoke
+synthetic_smoke=True
+seed 0 Gate 1 sanity: A vol_r2=-0.2221 (README 0.447) regime_auc=0.4276 (README 0.859) best_epoch=1 (README 1)
+decision=partly consistent
+reason=exactly one of (a) or (b) holds
+
+Next action is Zach's: fill in the five prediction lines in `prereg/joint_vs_frozen.md`, commit that change, then run on Kaggle with the cells in `notebooks/kaggle_joint_vs_frozen.md`. Do not start Step 8 until those Kaggle outputs exist.
+
+## Deviations
+
+- Environment: installed `pip install -e ".[ml]"` because the VM had no project dependencies.
+- Guard: if the given directory has no `*.parquet` files of its own, nested monthly files are listed by name so `--data` can be the download root. Files outside `[start, end]` are still never opened.
+- Time warp: a `[-2, 2]` offset draw can fail the strict-increase check, so invalid draws are redrawn.
+- Cached monthly parquet column names were not observed, because no real Binance files were downloaded or loaded.
