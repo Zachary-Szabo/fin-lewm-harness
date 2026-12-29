@@ -10,7 +10,7 @@
 - [x] Step 0: branch and log
 - [x] Step 1: preregistration addendum
 - [x] Step 2: data guard
-- [ ] Step 3: augmentations
+- [x] Step 3: augmentations
 - [ ] Step 4: two-stage frozen training
 - [ ] Step 5: direction probes and variant A wrapper
 - [ ] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
@@ -69,6 +69,24 @@ python3 -m pytest -q
 
 Pytest: `118 passed in 39.76s`
 
-Commit: recorded after this step's commit (see Step 3 entry).
+Commit: `60a04f1007196a79e69b6595d7e3b5550825d768`
 
-Next: Step 3 — monotone time-warp augmentation.
+## Step 3: monotone time-warp augmentation
+
+What was done:
+- Added `src/lewm_harness/world_model/augment.py` with `time_warp` and `warp_source_positions`.
+- Knots for `seq_len=16` are `0, 4, 8, 12, 15`. Interior offsets are uniform in `[-2, 2]`. Ends are pinned. Output is linear interpolation per channel.
+- Added warp tests: shape, pinned ends, strictly increasing map, no dependence on data outside the window, seed repeatability, values inside per-channel min/max.
+- Deviation: the prompt says knots 3–4 bars apart with offsets in `[-2, 2]` make `w` strictly increasing. Adjacent offsets of `+2` and `-2` can make the slope zero on a 4-bar gap, and the last gap is 3 bars, so a draw can fail the strict-increase check. Invalid draws are discarded and redrawn (up to 64 times) so the asserted map stays strictly increasing.
+
+Commands:
+```
+python3 -m pytest -q tests/test_joint_vs_frozen.py
+python3 -m pytest -q
+```
+
+Pytest: `123 passed in 38.74s`
+
+Commit: recorded after this step's commit (see Step 4 entry).
+
+Next: Step 4 — two-stage frozen encoder training.

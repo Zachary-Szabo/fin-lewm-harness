@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from lewm_harness.data.binance import load_ohlcv_parquet
+from lewm_harness.world_model.augment import time_warp, warp_source_positions
 from lewm_harness.world_model.jvf_guard import (
     GuardError,
     assert_allowed_frame,
@@ -136,3 +137,54 @@ def test_recomputed_ret_matches_load_ohlcv_parquet(tmp_path: Path) -> None:
     np.testing.assert_array_equal(guarded["ts"].to_numpy(), baseline["ts"].to_numpy())
     # Month boundary return is rebuilt from the previous close, not left as 0.
     assert guarded["ret"].iloc[8] == pytest.approx(130.0 / 107.0 - 1.0)
+
+
+def test_time_warp_shape_and_pinned_ends() -> None:
+    rng = np.random.default_rng(0)
+    windows = rng.normal(size=(5, 16, 5))
+    warped = time_warp(windows, np.random.default_rng(1))
+    assert warped.shape == windows.shape
+    np.testing.assert_allclose(warped[:, 0, :], windows[:, 0, :], atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(warped[:, -1, :], windows[:, -1, :], atol=0.0, rtol=0.0)
+
+
+def test_time_warp_mapping_is_strictly_increasing() -> None:
+    generator = np.random.default_rng(7)
+    for _ in range(50):
+        source = warp_source_positions(16, generator)
+        assert source[0] == 0.0
+        assert source[-1] == 15.0
+        assert np.all(np.diff(source) > 0.0)
+
+
+def test_time_warp_ignores_data_outside_the_window() -> None:
+    rng = np.random.default_rng(3)
+    series = rng.normal(size=(40, 5))
+    window = series[8:24][None, :, :]
+    isolated = time_warp(window, np.random.default_rng(11))
+    padded = np.concatenate([series[:8], series[8:24], series[24:]], axis=0)
+    from_slice = time_warp(padded[8:24][None, :, :], np.random.default_rng(11))
+    np.testing.assert_allclose(isolated, from_slice, atol=0.0, rtol=0.0)
+    # Changing bars outside [8, 24) cannot change the warp of that window.
+    padded[0] = 99.0
+    padded[-1] = -99.0
+    again = time_warp(padded[8:24][None, :, :], np.random.default_rng(11))
+    np.testing.assert_allclose(isolated, again, atol=0.0, rtol=0.0)
+
+
+def test_time_warp_same_seed_repeats() -> None:
+    windows = np.random.default_rng(0).normal(size=(4, 16, 5))
+    first = time_warp(windows, np.random.default_rng(21))
+    second = time_warp(windows, np.random.default_rng(21))
+    np.testing.assert_allclose(first, second, atol=0.0, rtol=0.0)
+
+
+def test_time_warp_stays_inside_channel_min_max() -> None:
+    windows = np.random.default_rng(4).normal(size=(6, 16, 5))
+    warped = time_warp(windows, np.random.default_rng(5))
+    for row in range(windows.shape[0]):
+        for channel in range(windows.shape[2]):
+            low = windows[row, :, channel].min()
+            high = windows[row, :, channel].max()
+            assert np.all(warped[row, :, channel] >= low - 1e-12)
+            assert np.all(warped[row, :, channel] <= high + 1e-12)
