@@ -8,7 +8,7 @@
 ## Checklist
 
 - [x] Step 0: branch and log
-- [ ] Step 1: preregistration addendum
+- [x] Step 1: preregistration addendum
 - [ ] Step 2: data guard
 - [ ] Step 3: augmentations
 - [ ] Step 4: two-stage frozen training
@@ -35,6 +35,22 @@ python3 -m pytest -q
 
 Pytest: `109 passed in 39.26s`
 
-Commit: recorded after this step's commit (see Step 1 entry).
+Commit: `fde5479c51700ced35f3f059c979ec7276642f96`
 
-Next: Step 1 — write `prereg/joint_vs_frozen.md` with blank prediction lines, before any training or probing.
+## Step 1: preregistration addendum
+
+What was done:
+- Created `prereg/joint_vs_frozen.md` with the question, paper claims, variants A and B, augmentations, checkpoint rules, probes, data and split, seeds, budget, statistics, decision rules, known mismatches, epoch-selection caveat, data limits, and an empty deviations section.
+- Left Zach's five prediction lines as the blank template. They were not filled in.
+- No training or probing was run.
+
+Commands:
+```
+python3 -m pytest -q
+```
+
+Pytest: `109 passed in 38.34s`
+
+Commit: recorded after this step's commit (see Step 2 entry).
+
+Next: Step 2 — data guard. Code steps 2–6 may continue on synthetic data only. Real BTC runs wait until Zach fills in and commits his predictions.
