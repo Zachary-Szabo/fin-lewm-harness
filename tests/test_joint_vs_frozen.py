@@ -17,6 +17,10 @@ from lewm_harness.world_model.direction_probes import (
     next_window_return,
     probe_windows,
 )
+from lewm_harness.world_model.jvf_compare import (
+    WindowPredictions,
+    paired_block_bootstrap,
+)
 from lewm_harness.world_model.frozen_train import (
     run_frozen_training,
     train_stage1,
@@ -443,3 +447,113 @@ def test_probes_match_gate1_and_drop_zero_returns_only_for_direction(tmp_path: P
     assert report.n_direction_dropped_test >= 1
     assert report.n_direction_test == report.n_test - report.n_direction_dropped_test
     assert np.isfinite(report.return_r2)
+
+
+def _dummy_predictions(n: int = 40, shift: float = 0.0) -> WindowPredictions:
+    rng = np.random.default_rng(0)
+    vol_true = rng.random(n)
+    return WindowPredictions(
+        vol_true=vol_true,
+        vol_pred=vol_true + shift,
+        regime_true=(vol_true > 0.5).astype(np.int64),
+        regime_score=vol_true + shift,
+        return_true=rng.normal(size=n),
+        return_pred=rng.normal(size=n),
+        direction_true=rng.integers(0, 2, size=n),
+        direction_score=rng.random(n),
+        direction_keep=np.ones(n, dtype=bool),
+    )
+
+
+def test_paired_bootstrap_identical_inputs_have_zero_width_ci() -> None:
+    pred = _dummy_predictions()
+    result = paired_block_bootstrap([pred], [pred], draws=40, block_len=8, seed=12345)
+    for contrast in result.values():
+        assert contrast.mean == pytest.approx(0.0, abs=1e-12)
+        assert contrast.ci_low == pytest.approx(0.0, abs=1e-12)
+        assert contrast.ci_high == pytest.approx(0.0, abs=1e-12)
+
+
+def test_blank_predictions_block_a_real_data_run(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "scripts/run_joint_vs_frozen.py",
+            "--data",
+            str(tmp_path / "BTCUSDT" / "5m"),
+            "--out",
+            str(tmp_path / "out"),
+        ],
+        cwd=repo,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert completed.returncode != 0
+    combined = completed.stdout + completed.stderr
+    assert "blank template" in combined or "predictions" in combined.lower()
+
+
+def test_synthetic_smoke_writes_outputs_and_resume_skips(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    repo = Path(__file__).resolve().parents[1]
+    log_path = repo / "docs" / "joint_vs_frozen_log.md"
+    log_before = log_path.read_bytes() if log_path.is_file() else None
+    out = tmp_path / "smoke"
+    command = [
+        sys.executable,
+        "scripts/run_joint_vs_frozen.py",
+        "--synthetic-smoke",
+        "--device",
+        "cpu",
+        "--epochs",
+        "1",
+        "--n-steps",
+        "400",
+        "--seeds",
+        "0",
+        "--bootstrap-draws",
+        "20",
+        "--block-len",
+        "32",
+        "--out",
+        str(out),
+    ]
+    try:
+        first = subprocess.run(
+            command, cwd=repo, check=False, capture_output=True, text=True, timeout=120
+        )
+        assert first.returncode == 0, first.stderr + first.stdout
+        for name in (
+            "per_seed.csv",
+            "summary.csv",
+            "contrasts.csv",
+            "summary.txt",
+            "run_args.json",
+            "pred_A_seed0.npz",
+            "pred_B_seed0.npz",
+            "pred_Alast_seed0.npz",
+        ):
+            assert (out / name).is_file(), name
+        assert (out / "A_seed0" / "best.pt").is_file()
+        assert (out / "B_seed0" / "best.pt").is_file()
+        resumed = subprocess.run(
+            command + ["--resume"],
+            cwd=repo,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert resumed.returncode == 0, resumed.stderr + resumed.stdout
+        assert "skipping finished seed 0" in resumed.stdout
+    finally:
+        if log_before is not None:
+            log_path.write_bytes(log_before)

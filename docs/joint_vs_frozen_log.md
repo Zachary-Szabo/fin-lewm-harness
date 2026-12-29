@@ -13,7 +13,7 @@
 - [x] Step 3: augmentations
 - [x] Step 4: two-stage frozen training
 - [x] Step 5: direction probes and variant A wrapper
-- [ ] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
+- [x] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
 - [ ] Step 7: synthetic smoke and readiness check
 - [ ] Step 8: after Zach's Kaggle run (not in this task)
 
@@ -126,6 +126,25 @@ python3 -m pytest -q
 
 Pytest: `131 passed in 39.61s`
 
-Commit: recorded after this step's commit (see Step 6 entry).
+Commit: `56c5e36a25cf998c6b764d88a5bbbfb0de41c356`
 
-Next: Step 6 — comparison runner, bootstrap, CLI, and Kaggle notes.
+## Step 6: comparison runner, bootstrap, CLI, Kaggle entry
+
+What was done:
+- Added `src/lewm_harness/world_model/jvf_compare.py` with the paired moving-block bootstrap (block length 32, 2,000 draws, seed 12345), seed averaging, and the preregistered decision rule.
+- Added `scripts/run_joint_vs_frozen.py`. Real-data runs refuse blank predictions or an uncommitted prereg file. Synthetic smoke is allowed without predictions. Each seed writes A, B, and A-last probes, then `per_seed.csv`. `--resume` skips finished seeds.
+- Added `notebooks/kaggle_joint_vs_frozen.md` with copy-paste Kaggle cells. Download is pinned to BTCUSDT 5m, 2024-01..2024-12.
+- Tests: synthetic CPU smoke writes all files; identical bootstrap inputs give a zero-width CI at 0; blank predictions block a real-data run; resume skips a finished seed.
+- No real BTC data was loaded. The smoke run appended a results block to this log; the test restored the log afterward so this step's commit stays clean.
+
+Commands:
+```
+python3 -m pytest -q tests/test_joint_vs_frozen.py
+python3 -m pytest -q
+```
+
+Pytest: `134 passed in 51.18s`
+
+Commit: recorded after this step's commit (see Step 7 entry).
+
+Next: Step 7 — synthetic smoke and readiness check. Stop after Step 7.
