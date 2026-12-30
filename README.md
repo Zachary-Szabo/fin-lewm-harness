@@ -361,3 +361,37 @@ Re-download 2024-07..2025-12 in one call (`adjustment=all` as-of) into a separat
 ```
 
 Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`. A second holdout into a **new** `--out` is refused by `HOLDOUT_STARTED.json`. If cell 4 dies mid-run, resume with the same flags plus `--holdout-resume` (same `--out` and selection); that appends `resumed_at_utc` and continues. Deleting the ledger by hand to start over is a visible deviation.
+
+## Joint vs frozen encoder (arXiv 2612.41421)
+
+This check asks whether jointly training the small PatchTST encoder with the JEPA prediction objective suppresses linearly readable next-window direction information, while favoring persistent features such as volatility, relative to a two-stage encoder that is pretrained with time-warp view invariance and then frozen. The paper reports that joint optimization "suppresses information about price changes in favor of more persistent features, such as spread and volatility" (Sections 4 and 6). Gate 1 had only measured volatility and a volatility regime, so this experiment added direction AUC and next-window return R².
+
+Zach's preregistered predictions were that frozen (B) would be slightly better on direction AUC and return R², and that joint (A) would stay ahead on vol R² and regime AUC. The Kaggle run used BTCUSDT 5m for 2024, seeds 0–4, `--epochs 20 --patience 5 --pred-hop 1`, GPU and `--amp`. Console output is in `docs/results_joint_vs_frozen/summary_kaggle_2026-12-30.txt`.
+
+Primary contrasts, averaged over the five seeds. Positive direction or return contrasts would mean frozen is better; positive vol or regime contrasts mean joint is better. The 95% intervals are the preregistered paired moving-block bootstrap over test windows (block length 32, 2,000 draws, seed 12345).
+
+| contrast | mean | 95% CI | sign agreement |
+| --- | --- | --- | --- |
+| direction AUC, B − A | -0.0196 | [-0.0311, -0.0074] | 0/5 |
+| return R², B − A | -0.0043 | [-0.0125, 0.0012] | 2/5 |
+| vol R², A − B | 0.0849 | [0.0420, 0.1590] | 4/5 |
+| regime AUC, A − B | 0.0139 | [0.0098, 0.0179] | 5/5 |
+
+A-last diagnostic: the same conclusion, so A's vol-based epoch selection does not drive the result.
+
+Decision: **not consistent with the paper at this scale**. The direction contrast goes the other way, and its 95% CI excludes 0. Joint A stayed ahead on regime AUC in every seed, and ahead on vol R² in four of five seeds. That is a result on this asset, year, model, and probe setup. It does not show that the paper is wrong, and it does not prove that joint training causes a loss of directional information.
+
+Prediction scorecard:
+- Prediction 1 was wrong: B's direction AUC was lower than A's, not higher.
+- Prediction 2 had the wrong direction, but the return-R² CI includes 0, so the run does not show a difference.
+- Prediction 3 was right: A stayed ahead on vol R² and regime AUC.
+- Prediction 4 was right on the Gate 1 scores (vol R² 0.4432 vs about 0.447, regime AUC 0.8601 vs about 0.859) except `best_epoch` was 2 rather than 1.
+
+Limitations:
+- The CI covers test-window sampling for these trained models. It does not cover training-seed variation, and five seeds is a small sample.
+- One asset and one year of 5-minute OHLCV, versus the paper's 1 Hz quotes and trades on about 3,000 US stocks.
+- A small 1-layer PatchTST, and an EMA target encoder in the joint model.
+- Linear probes, not a trading policy.
+- Time-warp invariance in stage 1 may remove timing information that carries direction. That is a hypothesis and was not tested.
+- B seed 4 had an unstable stage-1 vol R² of 0.130, which inflates the vol contrast. As a descriptive note only, A − B vol R² excluding seed 4 is roughly +0.03.
+- A seed 0 `best_epoch` was 2 versus the README's 1, likely GPU/AMP nondeterminism; the Gate 1 vol R² and regime AUC still reproduced closely.
