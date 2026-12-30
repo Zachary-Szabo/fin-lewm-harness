@@ -373,7 +373,7 @@ Primary contrasts, averaged over the five seeds. Positive direction or return co
 | contrast | mean | 95% CI | sign agreement |
 | --- | --- | --- | --- |
 | direction AUC, B − A | -0.0196 | [-0.0311, -0.0074] | 0/5 |
-| return R², B − A | -0.0043 | [-0.0125, 0.0012] | 2/5 |
+| return R², B − A | -0.0043 | [-0.0124, 0.0012] | 2/5 |
 | vol R², A − B | 0.0849 | [0.0420, 0.1590] | 4/5 |
 | regime AUC, A − B | 0.0139 | [0.0098, 0.0179] | 5/5 |
 
