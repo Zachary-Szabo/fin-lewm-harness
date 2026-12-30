@@ -195,3 +195,5 @@ Next action is Zach's: fill in the five prediction lines in `prereg/joint_vs_fro
 - Guard: if the given directory has no `*.parquet` files of its own, nested monthly files are listed by name so `--data` can be the download root. Files outside `[start, end]` are still never opened.
 - Time warp: a `[-2, 2]` offset draw can fail the strict-increase check, so invalid draws are redrawn.
 - Cached monthly parquet column names were not observed, because no real Binance files were downloaded or loaded.
+
+Zach's predictions were committed in `9d3e320fbfab5f53df13aa03e4405360bfeeb198`.
