@@ -223,6 +223,7 @@ Logged notes and deviations:
 - A seed 0 `best_epoch` was 2 vs README 1. Vol R² 0.4432 vs 0.447 and regime AUC 0.8601 vs 0.859 reproduced closely. The epoch mismatch is likely GPU/AMP nondeterminism.
 - Parquet columns observed: `['ts', 'open', 'high', 'low', 'close', 'volume', 'ret']`.
 - B seed 4 had an unstable stage-1 result (vol R² 0.130), which inflates the vol contrast. Descriptive note only, not a re-analysis: A − B vol R² excluding seed 4 is roughly +0.03.
+- `B_seed4/stage1_history.csv` shows stage 1 ran all 20 epochs with no early stop and no loss spike; it selected epoch 19 by lowest validation stage-1 loss, while diagnostic val vol R² drifted from about 0.197 at epoch 1 to about 0.106 at epoch 20.
 - The CI covers test-window sampling, not training-seed variation. Five seeds is a small sample.
 
 These results can be described as not consistent with the paper at this scale. They do not show that the paper is wrong, and they do not prove a causal claim about joint training.
