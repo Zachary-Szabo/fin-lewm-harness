@@ -15,7 +15,7 @@
 - [x] Step 5: direction probes and variant A wrapper
 - [x] Step 6: comparison runner, bootstrap, CLI, Kaggle entry
 - [x] Step 7: synthetic smoke and readiness check
-- [ ] Step 8: after Zach's Kaggle run (not in this task)
+- [x] Step 8: after Zach's Kaggle run
 
 ## Step 0: branch and log
 
@@ -197,3 +197,41 @@ Next action is Zach's: fill in the five prediction lines in `prereg/joint_vs_fro
 - Cached monthly parquet column names were not observed, because no real Binance files were downloaded or loaded.
 
 Zach's predictions were committed in `9d3e320fbfab5f53df13aa03e4405360bfeeb198`.
+
+## Step 8: Kaggle results
+
+What was done:
+- Zach ran the real-data comparison on Kaggle: BTCUSDT 5m 2024, seeds 0–4, epochs 20, patience 5, pred-hop 1, GPU with `--amp`.
+- Saved the console output verbatim as `docs/results_joint_vs_frozen/summary_kaggle_2026-12-30.txt`.
+- Did not re-run training or any real-data job. Did not change settings. Did not edit `prereg/joint_vs_frozen.md`.
+- `per_seed.csv`, `contrasts.csv`, and per-window prediction files were not in the provided output; they remain in Zach's Kaggle saved version.
+
+Decision: **not consistent**. Reason from the runner: the direction contrast goes the other way with its CI excluding 0.
+
+Primary contrasts (A best checkpoint), seed-averaged:
+
+| contrast | mean | 95% CI | sign agreement |
+| --- | --- | --- | --- |
+| direction AUC, B − A | -0.019646 | [-0.031123, -0.007434] | 0/5 |
+| return R², B − A | -0.004325 | [-0.012450, 0.001246] | 2/5 |
+| vol R², A − B | 0.084906 | [0.042038, 0.159040] | 4/5 |
+| regime AUC, A − B | 0.013900 | [0.009802, 0.017925] | 5/5 |
+
+A-last diagnostic: same conclusion (direction B − A mean -0.018112, CI [-0.030007, -0.005604]). A's vol-based epoch selection does not drive the result.
+
+Logged notes and deviations:
+- A seed 0 `best_epoch` was 2 vs README 1. Vol R² 0.4432 vs 0.447 and regime AUC 0.8601 vs 0.859 reproduced closely. The epoch mismatch is likely GPU/AMP nondeterminism.
+- Parquet columns observed: `['ts', 'open', 'high', 'low', 'close', 'volume', 'ret']`.
+- B seed 4 had an unstable stage-1 result (vol R² 0.130), which inflates the vol contrast. Descriptive note only, not a re-analysis: A − B vol R² excluding seed 4 is roughly +0.03.
+- The CI covers test-window sampling, not training-seed variation. Five seeds is a small sample.
+
+These results can be described as not consistent with the paper at this scale. They do not show that the paper is wrong, and they do not prove a causal claim about joint training.
+
+Commands:
+```
+python3 -m pytest -q
+```
+
+Pytest: `134 passed in 53.65s`
+
+Next: add the README section. No further training.
