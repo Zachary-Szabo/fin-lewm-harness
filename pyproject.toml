@@ -6,20 +6,35 @@ build-backend = "setuptools.build_meta"
 name = "lewm-harness"
 version = "0.1.0"
 description = "Leak-free walk-forward and Monte Carlo harness for benchmarking a JEPA world model against Kalman and HMM filters."
+readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "numpy>=1.26",
     "pandas>=2.1",
     "scipy>=1.11",
     "scikit-learn>=1.3",
-    "pytest>=7.4",
+    "pyarrow>=14",
+    "requests>=2.31",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Zachary-Szabo/fin-lewm-harness"
+Repository = "https://github.com/Zachary-Szabo/fin-lewm-harness"
 
 [project.optional-dependencies]
 ml = [
     "torch>=2.2",
-    "pyarrow>=14",
-    "requests>=2.31",
+]
+plot = [
+    "matplotlib>=3.8",
+]
+stats = [
+    "statsmodels>=0.14",
+]
+dev = [
+    "pytest>=7.4",
 ]
 
 [tool.setuptools.packages.find]

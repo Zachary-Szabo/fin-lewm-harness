@@ -5,4 +5,11 @@ __pycache__/
 *.pyc
 /data/
 *.pt
+*.npz
 checkpoints/
+.ipynb_checkpoints/
+docs/figures/
+dist/
+build/
+.ruff_cache/
+.mypy_cache/
