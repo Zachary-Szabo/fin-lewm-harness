@@ -1,5 +1,55 @@
 # fin-lewm-harness
 
+A leak-free backtest harness for a JEPA-style market world model (LeWM), compared with a Kalman local-level filter and a two-state Gaussian HMM on the same causal contract. Identity, Kalman, HMM, and LeWM all see one bar at a time. The next return is scored after the decision.
+
+## Findings
+
+These are the results currently written up in this repository. None of them is a claim of trading alpha.
+
+- BTCUSDT 1-hour walk-forward, 2022-07 through 2024-12, 4 bp: every strategy × filter mean Sharpe is negative. The best LeWM cell is momentum at −0.88.
+- Gate 1 on BTC 5-minute bars for 2024, held-out test tail of one training run: LeWM next-window vol R² 0.447 versus 0.368 for the raw-feature probe, and regime AUC 0.859 versus 0.835. That is a representation check, not a trading result.
+- BTC/ETH 1-hour pairs: the local overlay ablation found no gross edge on this sample. The large Sharpe gap versus the raw book at 4 bp was mostly fee drag from per-bar resizing. LeWM Kaggle numbers for that book are not in this file.
+- Joint versus frozen encoder, BTCUSDT 5-minute bars, 2024, five seeds: **not consistent** with [arXiv 2612.41421](https://arxiv.org/abs/2612.41421) at this scale. Details are in the last section. Code for that test is not on `main`.
+- Phase 5 QQQ holdout is preregistered in [`prereg/phase5_qqq.md`](prereg/phase5_qqq.md) and has **not yet been run**.
+
+## Install and tests
+
+Python 3.11 or newer.
+
+```bash
+python3 -m pip install -e ".[ml,dev]"
+python3 -m pytest -v
+python3 scripts/run_benchmark.py
+```
+
+`pyarrow` and `requests` are core dependencies, so parquet loads and Binance/Alpaca downloads work after a plain `pip install -e .`. The `[ml]` extra adds PyTorch. The `[dev]` extra adds pytest. Plotting needs `[plot]` (`matplotlib`). Train-spread ADF needs `[stats]` (`statsmodels`); without it the statistic is NaN.
+
+## Where results live
+
+- Synthetic Monte Carlo / walk-forward table: [Benchmark](#benchmark)
+- BTCUSDT real-data walk-forward: [Results: Real-data walk-forward](#results-real-data-walk-forward-btcusdt-binance-usd-m)
+- BTC/ETH pairs overlay notes: [Phase 4b](#phase-4b-overlay-ablation-across-filters) and [Phase 4c](#phase-4c-overlay-sizing)
+- Joint vs frozen encoder tables and CSVs: [Joint vs frozen encoder](#joint-vs-frozen-encoder-arxiv-261241421) and `docs/results_joint_vs_frozen/`
+- Phase 5: preregistered, not yet run. See [Phase 5](#phase-5-qqq-pre-registered-holdout)
+
+## Contents
+
+- [Findings](#findings)
+- [Install and tests](#install-and-tests)
+- [Where results live](#where-results-live)
+- [Causal contract](#causal-contract)
+- [Overlay](#overlay)
+- [Metrics](#metrics)
+- [Run](#run)
+- [Benchmark](#benchmark)
+- [Phase 3: Real-data walk-forward](#phase-3-real-data-walk-forward)
+- [Results: Real-data walk-forward (BTCUSDT, Binance USDⓈ-M)](#results-real-data-walk-forward-btcusdt-binance-usd-m)
+- [Phase 4: BTC/ETH pairs stat-arb](#phase-4-btcheth-pairs-stat-arb)
+- [Phase 4b: overlay ablation across filters](#phase-4b-overlay-ablation-across-filters)
+- [Phase 4c: overlay sizing](#phase-4c-overlay-sizing)
+- [Phase 5: QQQ pre-registered holdout](#phase-5-qqq-pre-registered-holdout)
+- [Joint vs frozen encoder (arXiv 2612.41421)](#joint-vs-frozen-encoder-arxiv-261241421)
+
 A leak-free backtest that benchmarks a JEPA-style market world model (LeWM) against a Kalman local-level filter and a two-state Gaussian HMM. Identity, Kalman, HMM, and LeWM all run on the same causal contract.
 
 ## Causal contract
@@ -47,7 +97,7 @@ The backtester clips the published position to `[-1, 1]`.
 
 ## Run
 
-From the repository root. The benchmark script puts `src` on `sys.path`; pytest does the same via `pyproject.toml`.
+From the repository root. The benchmark script puts `src` on `sys.path`; pytest does the same via `pyproject.toml`. Install first with `python3 -m pip install -e ".[ml,dev]"` (Python >= 3.11).
 
 ```bash
 python3 -m pytest -v
@@ -59,7 +109,7 @@ The world model is an optional extra. It trains on CPU without a GPU:
 ```bash
 python3 -m pip install -e ".[ml]"
 python3 scripts/train_lewm.py --synthetic-smoke --device cpu --epochs 2 --pred-hop 1 --out checkpoint.pt
-python3 scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 5m --start 2023-01 --end 2025-12 --out data/binance
+python3 scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 5m --start 2022-01 --end 2024-12 --out data/binance
 ```
 
 `load_ohlcv_parquet` sets `frame.attrs["periods_per_year"]` (`365 * 24 * 12` for 5-minute bars). Pass that into `run_walk_forward` and `compute_metrics`.
@@ -93,7 +143,7 @@ Each window trains only on its past months. A validation tail (`val_frac` 0.1 by
 On a Kaggle T4, write outputs under `/kaggle/working` and turn on mixed precision (`--amp` uses fp16 on a T4 and bf16 on Ampere or newer):
 
 ```bash
-python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 5m --start 2023-01 --end 2025-12 --out /kaggle/working/data
+python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 5m --start 2022-01 --end 2024-12 --out /kaggle/working/data
 python scripts/train_lewm.py --data /kaggle/working/data/BTCUSDT/5m --device cuda --amp --epochs 20 --pred-hop 1 --patience 5 --out /kaggle/working/lewm
 python scripts/run_walk_forward.py --data /kaggle/working/data/BTCUSDT/5m --device cuda --amp --epochs 20 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --pred-hop 1 --out /kaggle/working/walk_forward
 ```
@@ -163,7 +213,7 @@ Caveats. One seed and one symbol. Nine comparisons (3 strategies × 3 baselines)
 
 ### Plots
 
-`scripts/plot_walk_forward.py` reads a `windows.csv` from this harness and writes two figures per strategy: a grouped bar chart of the per-window LeWM-minus-baseline Sharpe, and the cumulative sum of those deltas. Generate them from the real CSV. The images are not in the repo.
+`scripts/plot_walk_forward.py` reads a `windows.csv` from this harness and writes two figures per strategy: a grouped bar chart of the per-window LeWM-minus-baseline Sharpe, and the cumulative sum of those deltas. Generate them from the real CSV. The images are not in the repo. Install the plot extra first: `python3 -m pip install -e ".[plot]"`.
 
 ```bash
 python scripts/plot_walk_forward.py --windows /path/to/windows.csv --out docs/figures
@@ -196,13 +246,13 @@ PnL is `pos_a_t * ret_a_{t+1} + pos_b_t * ret_b_{t+1} - fee_bps * 1e-4 * (|d pos
 
 `--filter-on spread` (the default) trains Identity, Kalman, HMM, and LeWM on a synthetic series whose return is the spread change and whose close compounds those changes. That frame has no OHLCV, so LeWM's high-low-range and log-volume channels are 0 and the model sees fewer inputs than in the Phase 3 BTC run. `--filter-on a` keeps leg-A OHLCV and uses that state to overlay the pair. Either way, fit and LeWM training see the train months only. The test months of both legs stay out of the scaler, the optimizer, the probe fit, the epoch choice, and the train-only hedge. `--reuse-checkpoints` hashes the pair symbols, the hedge mode, the filter-on mode, and a fingerprint of each leg's train rows.
 
-`--seeds` stays a list. Use more than one seed on a real run. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades` (bars where size changed, including rebalances), `n_entries` (flat-to-invested transitions; a direct sign flip with no flat bar is not an entry), `rebalance_fraction` (fraction of bars with a non-zero size change), `invested_fraction` (`1 - flat_fraction`), and a deprecated `active_fraction` alias of `rebalance_fraction` for one release. `active_fraction` is **not** time in market. For the pairs book the file also stores the start-of-test hedge, optional end-of-test beta, train-spread persistence, mean gross exposure, plus `fee_bps` and `overlay_sizing` so separate runs can be concatenated. Train-spread ADF needs statsmodels; without it the statistic is NaN and the AR(1) half-life is still reported. An ADF on an OLS residual should be read against Engle-Granger critical values (about -3.34 at 5% for two series with a constant), not the ordinary -2.86 unit-root cutoff. That cutoff fits `train_ols` (one residual). For `expanding_ols` / `rolling_ols` the train spread is not a single OLS residual, so the cutoff is only approximate there.
+`--seeds` stays a list. Use more than one seed on a real run. The summary still prints LeWM minus each baseline, with N, the sign count (ties within `1e-9` counted as zero), the per-window Sharpe deltas, the mean total-return delta, and a bootstrap CI only when N is at least 8. `windows.csv` also records `n_trades` (bars where size changed, including rebalances), `n_entries` (flat-to-invested transitions; a direct sign flip with no flat bar is not an entry), `rebalance_fraction` (fraction of bars with a non-zero size change), `invested_fraction` (`1 - flat_fraction`), and a deprecated `active_fraction` alias of `rebalance_fraction` for one release. `active_fraction` is **not** time in market. For the pairs book the file also stores the start-of-test hedge, optional end-of-test beta, train-spread persistence, mean gross exposure, plus `fee_bps` and `overlay_sizing` so separate runs can be concatenated. Train-spread ADF needs statsmodels (`pip install -e ".[stats]"`); without it the statistic is NaN and the AR(1) half-life is still reported. An ADF on an OLS residual should be read against Engle-Granger critical values (about -3.34 at 5% for two series with a constant), not the ordinary -2.86 unit-root cutoff. That cutoff fits `train_ols` (one residual). For `expanding_ols` / `rolling_ols` the train spread is not a single OLS residual, so the cutoff is only approximate there.
 
 No BTC/ETH numbers are in this file yet. A Kaggle notebook cell for the 1-hour run:
 
 ```text
 %cd /kaggle/working/fin-lewm-harness
-!git fetch origin && git checkout main && git pull && pip install -q -e .
+!git fetch origin && git checkout main && git pull && pip install -q -e ".[ml]"
 !python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
 !python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --out /kaggle/working/wf_btc_eth_1h_pairs
 ```
@@ -235,7 +285,7 @@ Checkpoints live under `<out>/checkpoints`, so a new `--out` has nothing to reus
 
 ```text
 %cd /kaggle/working/fin-lewm-harness
-!git fetch origin && git checkout main && git pull && pip install -q -e .
+!git fetch origin && git checkout main && git pull && pip install -q -e ".[ml]"
 !test -d data/binance/BTCUSDT/1h && test -d data/binance/ETHUSDT/1h || python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
 !mkdir -p /kaggle/working/wf_btc_eth_1h_pairs_ablation && cp -rn /kaggle/working/wf_btc_eth_1h_pairs/checkpoints /kaggle/working/wf_btc_eth_1h_pairs_ablation/
 !python scripts/run_walk_forward.py --data data/binance --pair BTCUSDT ETHUSDT --interval 1h --device cuda --amp --epochs 10 --patience 3 --seeds 0 1 2 --train-months 6 --test-months 1 --step-months 1 --hedge-mode train_ols --filter-on spread --fee-bps 4 --overlay-ablation --reuse-checkpoints --out /kaggle/working/wf_btc_eth_1h_pairs_ablation
@@ -245,7 +295,7 @@ If the Phase 4 output only exists in a saved notebook version, attach it as inpu
 
 ## Phase 4c: overlay sizing
 
-`--overlay-sizing {every_bar,at_entry}` (default `every_bar`) controls when the surprise × vol multiplier is refreshed. Default runs stay bit-identical to main (same numbers; new columns `rebalance_fraction`, `invested_fraction`, `fee_bps`, `overlay_sizing`).
+`--overlay-sizing {every_bar,at_entry}` (default `every_bar`) controls when the surprise × vol multiplier is refreshed. Default runs keep the previous `every_bar` numbers and add columns `rebalance_fraction`, `invested_fraction`, `fee_bps`, and `overlay_sizing`.
 
 - `every_bar`: recompute the multipliers on every bar (Phase 4b behavior). Resizes the book while invested and pays fees on that churn.
 - `at_entry`: freeze the multiplier when the book leaves flat (or flips sign, or returns from a regime pause). For the pairs ±1 book this freezes size between entry and exit. For continuous books it freezes the multiplier, not the raw signal. The overlay still never opens a flat book.
@@ -256,20 +306,20 @@ Local prototype (identity / Kalman / HMM, seed 0, no LeWM, exploratory; LeWM pen
 
 "The overlay hurts" is true at 4 bp mainly because of rebalancing costs. At 0 bp the overlay is roughly neutral. The book itself has no gross edge on this sample, so no filter result here is evidence of alpha. One pair, one window scheme, many comparisons: treat the numbers as diagnostic, not a claim.
 
-### Kaggle placeholder (fee × sizing)
+### Kaggle fee × sizing runs (not run)
 
 | run | fee_bps | overlay_sizing | notes |
 | --- | ---: | --- | --- |
 | `wf_btc_eth_1h_pairs_ablation` | 4 | every_bar | already finished; do not rerun |
-| `wf_pairs_4c_fee0_everybar` | 0 | every_bar | TODO after Kaggle |
-| `wf_pairs_4c_fee0_atentry` | 0 | at_entry | TODO after Kaggle |
-| `wf_pairs_4c_fee4_atentry` | 4 | at_entry | TODO after Kaggle |
+| `wf_pairs_4c_fee0_everybar` | 0 | every_bar | not run |
+| `wf_pairs_4c_fee0_atentry` | 0 | at_entry | not run |
+| `wf_pairs_4c_fee4_atentry` | 4 | at_entry | not run |
 
-Scoring-only cells. Needs this Phase 4c branch merged first (`git checkout main` will not have `--overlay-sizing` until then). Copy checkpoints from the Phase 4b ablation out dir. Every flag except `--fee-bps` and `--overlay-sizing` must match the Phase 4 run, or the hash will not match and it will retrain (hours instead of minutes).
+Scoring-only cells. `--overlay-sizing` is on `main`. Copy checkpoints from the Phase 4b ablation out dir. Every flag except `--fee-bps` and `--overlay-sizing` must match the Phase 4 run, or the hash will not match and it will retrain (hours instead of minutes).
 
 ```text
 %cd /kaggle/working/fin-lewm-harness
-!git fetch origin && git checkout main && git pull && pip install -q -e .
+!git fetch origin && git checkout main && git pull && pip install -q -e ".[ml]"
 !test -d data/binance/BTCUSDT/1h && test -d data/binance/ETHUSDT/1h || python scripts/download_binance.py --symbols BTCUSDT ETHUSDT --interval 1h --start 2022-01 --end 2024-12 --out data/binance
 !test -d /kaggle/working/wf_btc_eth_1h_pairs_ablation/checkpoints || echo "MISSING Phase 4b checkpoints: attach the saved version as input and copy from /kaggle/input/<slug>/wf_btc_eth_1h_pairs_ablation/checkpoints instead"
 !for d in fee0_everybar fee0_atentry fee4_atentry; do mkdir -p /kaggle/working/wf_pairs_4c_$d && cp -rn /kaggle/working/wf_btc_eth_1h_pairs_ablation/checkpoints /kaggle/working/wf_pairs_4c_$d/; done
@@ -284,7 +334,7 @@ When the runs finish, click Save Version (Quick Save keeps `/kaggle/working` out
 
 ## Phase 5: QQQ pre-registered holdout
 
-Last LeWM step. No pairs. One claim on a new asset with a pre-registered 2025 holdout: on QQQ, the LeWM surprise-only overlay with `--overlay-sizing at_entry` improves a simple single-asset strategy versus (a) the same overlay driven by Identity and (b) the raw strategy.
+Preregistered QQQ holdout, not yet run. No pairs. One claim on a new asset with a pre-registered 2025 holdout: on QQQ, the LeWM surprise-only overlay with `--overlay-sizing at_entry` improves a simple single-asset strategy versus (a) the same overlay driven by Identity and (b) the raw strategy. A later joint-versus-frozen encoder check is written up below; its code stays off `main` until this holdout runs.
 
 Full text, selection rule, pass bar, and prediction answers: [`prereg/phase5_qqq.md`](prereg/phase5_qqq.md).
 
@@ -300,13 +350,13 @@ The holdout guard stops accidental peeks (2025 bars in a dev run) and mismatched
 
 If cell 4 is interrupted mid-run, resume the **same** `--out` with `--holdout-resume` (and the same selection). That appends `resumed_at_utc` to the ledger and manifest and continues with `--reuse-checkpoints`. Resuming a different out dir or an edited selection is refused.
 
-### Results placeholder
+### Results (not yet run)
 
 | stage | strategy | comparison | N | mean ΔSharpe | 95% CI | signs | decision |
 | --- | --- | --- | ---: | ---: | --- | --- | --- |
-| dev | TODO | lewm_surprise − identity_surprise | 30 | TODO | TODO | TODO | TODO |
-| dev | TODO | lewm_surprise − lewm_none | 30 | TODO | TODO | TODO | TODO |
-| holdout | TODO | TODO | 12 | TODO | TODO | TODO | TODO |
+| dev | not yet run | lewm_surprise − identity_surprise | 30 | not yet run | not yet run | not yet run | not yet run |
+| dev | not yet run | lewm_surprise − lewm_none | 30 | not yet run | not yet run | not yet run | not yet run |
+| holdout | not yet run | not yet run | 12 | not yet run | not yet run | not yet run | not yet run |
 
 ### Kaggle cells
 
@@ -361,3 +411,39 @@ Re-download 2024-07..2025-12 in one call (`adjustment=all` as-of) into a separat
 ```
 
 Save Version immediately. Download `summary.txt`, `overlay_ablation_paired.csv`, `windows.csv`, `holdout_manifest.json`, and `phase5_selection.json`. A second holdout into a **new** `--out` is refused by `HOLDOUT_STARTED.json`. If cell 4 dies mid-run, resume with the same flags plus `--holdout-resume` (same `--out` and selection); that appends `resumed_at_utc` and continues. Deleting the ledger by hand to start over is a visible deviation.
+
+## Joint vs frozen encoder (arXiv 2612.41421)
+
+The code, preregistration, and Kaggle notebook for this check live on branch [`cursor/lewm-joint-vs-frozen-9972`](https://github.com/Zachary-Szabo/fin-lewm-harness/tree/cursor/lewm-joint-vs-frozen-9972) and are kept off `main` until the Phase 5 holdout runs. Links: [preregistration](https://github.com/Zachary-Szabo/fin-lewm-harness/blob/cursor/lewm-joint-vs-frozen-9972/prereg/joint_vs_frozen.md), [Kaggle notebook](https://github.com/Zachary-Szabo/fin-lewm-harness/blob/cursor/lewm-joint-vs-frozen-9972/notebooks/kaggle_joint_vs_frozen.md), [runner](https://github.com/Zachary-Szabo/fin-lewm-harness/blob/cursor/lewm-joint-vs-frozen-9972/scripts/run_joint_vs_frozen.py), [tests](https://github.com/Zachary-Szabo/fin-lewm-harness/blob/cursor/lewm-joint-vs-frozen-9972/tests/test_joint_vs_frozen.py). Results copied onto `main` are in [`docs/results_joint_vs_frozen/`](docs/results_joint_vs_frozen/) and the running log is [`docs/joint_vs_frozen_log.md`](docs/joint_vs_frozen_log.md).
+
+This check asks whether jointly training the small PatchTST encoder with the JEPA prediction objective suppresses linearly readable next-window direction information, while favoring persistent features such as volatility, relative to a two-stage encoder that is pretrained with time-warp view invariance and then frozen. The paper reports that joint optimization "suppresses information about price changes in favor of more persistent features, such as spread and volatility" (Sections 4 and 6). Gate 1 had only measured volatility and a volatility regime, so this experiment added direction AUC and next-window return R².
+
+Zach's preregistered predictions were that frozen (B) would be slightly better on direction AUC and return R², and that joint (A) would stay ahead on vol R² and regime AUC. The Kaggle run used BTCUSDT 5m for 2024, seeds 0–4, `--epochs 20 --patience 5 --pred-hop 1`, GPU and `--amp`. Console output is in `docs/results_joint_vs_frozen/summary_kaggle_2026-12-30.txt`.
+
+Primary contrasts, averaged over the five seeds. Positive direction or return contrasts would mean frozen is better; positive vol or regime contrasts mean joint is better. The 95% intervals are the preregistered paired moving-block bootstrap over test windows (block length 32, 2,000 draws, seed 12345).
+
+| contrast | mean | 95% CI | sign agreement |
+| --- | --- | --- | --- |
+| direction AUC, B − A | -0.0196 | [-0.0311, -0.0074] | 0/5 |
+| return R², B − A | -0.0043 | [-0.0124, 0.0012] | 2/5 |
+| vol R², A − B | 0.0849 | [0.0420, 0.1590] | 4/5 |
+| regime AUC, A − B | 0.0139 | [0.0098, 0.0179] | 5/5 |
+
+A-last diagnostic: the same conclusion, so A's vol-based epoch selection does not drive the result.
+
+Decision: **not consistent with the paper at this scale**. The direction contrast goes the other way, and its 95% CI excludes 0. Joint A stayed ahead on regime AUC in every seed, and ahead on vol R² in four of five seeds. That is a result on this asset, year, model, and probe setup. It does not show that the paper is wrong, and it does not prove that joint training causes a loss of directional information.
+
+Prediction scorecard:
+- Prediction 1 was wrong: B's direction AUC was lower than A's, not higher.
+- Prediction 2 had the wrong direction, but the return-R² CI includes 0, so the run does not show a difference.
+- Prediction 3 was right: A stayed ahead on vol R² and regime AUC.
+- Prediction 4 was right on the Gate 1 scores (vol R² 0.4432 vs about 0.447, regime AUC 0.8601 vs about 0.859) except `best_epoch` was 2 rather than 1.
+
+Limitations:
+- The CI covers test-window sampling for these trained models. It does not cover training-seed variation, and five seeds is a small sample.
+- One asset and one year of 5-minute OHLCV, versus the paper's 1 Hz quotes and trades on about 3,000 US stocks.
+- A small 1-layer PatchTST, and an EMA target encoder in the joint model.
+- Linear probes, not a trading policy.
+- Time-warp invariance in stage 1 may remove timing information that carries direction. That is a hypothesis and was not tested.
+- B seed 4 had an unstable stage-1 vol R² of 0.130, which inflates the vol contrast. As a descriptive note only, A − B vol R² excluding seed 4 is roughly +0.03.
+- A seed 0 `best_epoch` was 2 versus the README's 1, likely GPU/AMP nondeterminism; the Gate 1 vol R² and regime AUC still reproduced closely.

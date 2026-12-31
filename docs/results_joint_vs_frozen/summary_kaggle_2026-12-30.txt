@@ -1,0 +1,28 @@
+jvf parquet columns (BTCUSDT-5m-2024-01.parquet): ['ts', 'open', 'high', 'low', 'close', 'volume', 'ret']
+seed 0 Gate 1 sanity: A vol_r2=0.4432 (README 0.447) regime_auc=0.8601 (README 0.859) best_epoch=2 (README 1)
+seed=0 A vol_r2=0.4432 dir_auc=0.5318 B vol_r2=0.4147 dir_auc=0.5129
+seed=1 A vol_r2=0.4461 dir_auc=0.5312 B vol_r2=0.3888 dir_auc=0.5103
+seed=2 A vol_r2=0.3194 dir_auc=0.5296 B vol_r2=0.3276 dir_auc=0.5081
+seed=3 A vol_r2=0.4477 dir_auc=0.5298 B vol_r2=0.4046 dir_auc=0.5100
+seed=4 A vol_r2=0.4338 dir_auc=0.5288 B vol_r2=0.1300 dir_auc=0.5117
+Joint vs frozen encoder
+synthetic_smoke=False
+seeds=0 1 2 3 4
+bootstrap_draws=2000 block_len=32 bootstrap_seed=12345
+seed 0 Gate 1 sanity: A vol_r2=0.4432 (README 0.447) regime_auc=0.8601 (README 0.859) best_epoch=2 (README 1)
+decision=not consistent
+reason=the direction contrast goes the other way with its CI excluding 0
+The CI covers test-window sampling for these trained models. It does not cover training-seed variation beyond the seeds that were run.
+Results can be consistent with or not consistent with the paper. They cannot prove the paper's causal claim.
+
+Primary contrasts (A best checkpoint):
+direction_auc_B_minus_A: mean=-0.019646 ci=[-0.031123, -0.007434] sign_agree=0/5 per_seed=[-0.018904383622307286, -0.02088223661081834, -0.021492628453849028, -0.0198151450439511, -0.017133549425274675]
+return_r2_B_minus_A: mean=-0.004325 ci=[-0.012450, 0.001246] sign_agree=2/5 per_seed=[0.0016601467051615693, -0.0008967785712481469, -0.007880010809451221, -0.015166327504606336, 0.0006593608014158203]
+vol_r2_A_minus_B: mean=0.084906 ci=[0.042038, 0.159040] sign_agree=4/5 per_seed=[0.028458696628426594, 0.057315167253061516, -0.008193336222580117, 0.04308417100733675, 0.30386624666632966]
+regime_auc_A_minus_B: mean=0.013900 ci=[0.009802, 0.017925] sign_agree=5/5 per_seed=[0.011057884842909704, 0.01763331778848376, 0.009991276581879815, 0.012732973721368057, 0.018084178445863852]
+
+Diagnostic contrasts (A-last):
+direction_auc_B_minus_A: mean=-0.018112 ci=[-0.030007, -0.005604] sign_agree=0/5 per_seed=[-0.014943686676709866, -0.018786318907915045, -0.021492628453849028, -0.01833781031512749, -0.016997496344657526]
+return_r2_B_minus_A: mean=-0.004427 ci=[-0.013157, 0.001620] sign_agree=0/5 per_seed=[-0.0007478730898005104, -0.00036114465975267684, -0.007880010809451221, -0.010592963783249365, -0.0025548664294534618]
+vol_r2_A_minus_B: mean=0.059288 ci=[0.033740, 0.097592] sign_agree=4/5 per_seed=[0.025170929416409527, 0.04735005580882823, -0.008193336222580117, 0.016679328371862256, 0.2154345481795944]
+regime_auc_A_minus_B: mean=0.014096 ci=[0.009534, 0.018580] sign_agree=5/5 per_seed=[0.011008071999162983, 0.0173360470698396, 0.009991276581879815, 0.011473325011771007, 0.02067069144139788]
